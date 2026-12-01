@@ -29,6 +29,7 @@ import com.shuangpin.engine.Candidates
 import com.shuangpin.engine.Corrections
 import com.shuangpin.engine.CursorMove
 import com.shuangpin.engine.DataLoader
+import com.shuangpin.engine.FileCharPreference
 import com.shuangpin.engine.FileUserDict
 import com.shuangpin.engine.InputSession
 import com.shuangpin.engine.InputStage
@@ -430,6 +431,14 @@ class ShuangpinImeService : InputMethodService() {
      */
     private var userDict: FileUserDict? = null
 
+    /**
+     * **单字偏好**：音节 → 用户主动选过的字。
+     *
+     * 跟 [userDict] 分开：那个学「两个及以上字的词」（整句、组合），
+     * 这个记单字（名字里的怪字、游戏里的单字技能）。
+     */
+    private var charPref: FileCharPreference? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dictionaryThread: Thread? = null
 
@@ -544,6 +553,9 @@ class ShuangpinImeService : InputMethodService() {
             val dict = FileUserDict(File(filesDir, ImeSettings.USER_DICT_FILE))
             userDict = dict
             engine.userDict = dict
+            val pref = FileCharPreference(File(filesDir, ImeSettings.CHAR_PREF_FILE))
+            charPref = pref
+            engine.charPreference = pref
             mainHandler.post { refresh() }
         }.apply {
             name = "shuangpin-dict"
@@ -562,6 +574,7 @@ class ShuangpinImeService : InputMethodService() {
         }
         // 用户词库落盘：服务被杀之前把刚学的词写下去
         userDict?.flush()
+        charPref?.flush()
         super.onDestroy()
     }
 
@@ -598,6 +611,8 @@ class ShuangpinImeService : InputMethodService() {
         // 单手模式的键盘宽度：用户在设置里调过就按他调的来。
         keyboard?.widthRatio = settings?.kbWidthRatio
             ?: ShuangpinKeyboardView.ONE_HAND_WIDTH_RATIO
+        // 按键震动：设置里关掉就一个都不震（下次弹键盘生效）。
+        keyboard?.hapticEnabled = settings?.hapticEnabled ?: true
 
         // 设置键的位置跟着键盘形态走：
         // 右手模式 → 屏幕左边（正对常用标点竖列）
@@ -2102,6 +2117,8 @@ class ShuangpinImeService : InputMethodService() {
         when (item.kind) {
             // 单字是「前面的音节 + 这个字」
             CandidateKind.CHAR -> {
+                // 记单字偏好：用户点了这个字，下次同一个音节先给这个字。
+                learnCharPreference(item.pinyin, item.text)
                 // **分组里的字**：前面几组的默认文字 + 这个字，
                 // 剩下的音节留在会话里继续挑（用户反馈「滑动选词要从前面选起」）。
                 if (item.consumed > 0) {
@@ -2531,9 +2548,10 @@ class ShuangpinImeService : InputMethodService() {
     private fun panelSegmentChars(index: Int): List<String> {
         val hit = session.pending.getOrNull(index) ?: return emptyList()
         val syl = hit.syllable ?: return emptyList()
-        // 用 candidateCharList（一个汉字一个元素），不是把连写字符串按字符切：
+        // 用 candidateCharListPreferred（一个汉字一个元素，且把用户挑过的字提到前面），
+        // 不是把连写字符串按字符切：
         // 扩展区的字（𫘪 这种）在 UTF-16 里是两个码元，切开就是两个乱码。
-        return engine.candidateCharList(syl)
+        return engine.candidateCharListPreferred(syl)
             .filter { isRenderable(it) }
             .take(PANEL_CHAR_LIMIT)
     }
@@ -2592,6 +2610,9 @@ class ShuangpinImeService : InputMethodService() {
      */
     private fun pickPanelChar(segmentIndex: Int, ch: String) {
         if (segmentIndex !in panelPicked.indices) return
+        // 记单字偏好：面板里挑的字是**最明确的**选择信号
+        // （用户一个音节一个音节地挑出来的）。
+        learnCharPreference(session.pending.getOrNull(segmentIndex)?.syllable, ch)
         panelPicked[segmentIndex] = ch
         if (segmentIndex < panelSegments.size - 1) {
             panelSegmentIndex = segmentIndex + 1
@@ -2667,8 +2688,9 @@ class ShuangpinImeService : InputMethodService() {
             return
         }
         val syllable = session.pending[index].syllable ?: ""
-        // 一个汉字一个元素（扩展区的字是双码元，按字符切会裂成乱码）
-        val raw = engine.candidateCharList(syllable)
+        // 一个汉字一个元素（扩展区的字是双码元，按字符切会裂成乱码）；
+        // 用户挑过的字排在前面——改字的时候正是最需要它的地方。
+        val raw = engine.candidateCharListPreferred(syllable)
         if (raw.isEmpty()) {
             editingSyllable = null
             renderCandidates()
@@ -3336,9 +3358,11 @@ class ShuangpinImeService : InputMethodService() {
      * 上屏一次写一次文件的话，打字会一顿一顿的。
      */
     private val userDictFlush = Runnable {
-        val dict = userDict ?: return@Runnable
+        val dict = userDict
+        val pref = charPref
         Thread {
-            dict.flush()
+            dict?.flush()
+            pref?.flush()
         }.apply {
             isDaemon = true
             name = "userdict-flush"
@@ -3349,6 +3373,20 @@ class ShuangpinImeService : InputMethodService() {
     private fun scheduleUserDictFlush() {
         mainHandler.removeCallbacks(userDictFlush)
         mainHandler.postDelayed(userDictFlush, USER_DICT_FLUSH_DELAY_MS)
+    }
+
+    /**
+     * 记一笔**单字偏好**：这个音节下，用户主动选了这个字。
+     *
+     * 只该在「用户确实挑过」的时候调：点候选、在选字面板里挑、
+     * 滑到别的候选再按空格。
+     * **按空格上屏第一候选不要调**——那是默认行为，没有选择信号。
+     */
+    private fun learnCharPreference(syllable: String?, ch: String?) {
+        val pref = charPref ?: return
+        if (syllable.isNullOrEmpty() || ch.isNullOrEmpty()) return
+        pref.learn(syllable, ch)
+        scheduleUserDictFlush()
     }
 
     private fun commitChar(ch: String) {

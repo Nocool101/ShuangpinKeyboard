@@ -116,6 +116,19 @@ class ImeSettings(context: Context) {
         get() = prefs.getFloat(KEY_KB_WIDTH_RATIO, DEFAULT_KB_WIDTH_RATIO)
         set(v) = prefs.edit().putFloat(KEY_KB_WIDTH_RATIO, v.coerceIn(MIN_KB_WIDTH_RATIO, MAX_KB_WIDTH_RATIO)).apply()
 
+    /**
+     * **按键震动开关**（默认开）。
+     *
+     * 关掉之后**所有**按键反馈都不震：字母、底栏、长按挪光标、退格连删。
+     * 震动是「按对了没有」的即时反馈，单手小键尤其需要；
+     * 但它也真的有人受不了（会议、深夜、戴手套），所以得能关。
+     *
+     * 改完**下次弹键盘生效**（跟键盘布局一样——服务常驻，不会为改设置重建）。
+     */
+    var hapticEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HAPTIC_ENABLED, true)
+        set(v) = prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, v).apply()
+
     // ------------------------------------------------------------------
     // 端侧重排
     // ------------------------------------------------------------------
@@ -268,6 +281,9 @@ class ImeSettings(context: Context) {
         /** 单手模式键盘宽度比例。 */
         const val KEY_KB_WIDTH_RATIO = "key.widthRatio"
 
+        /** 按键震动开关。 */
+        const val KEY_HAPTIC_ENABLED = "key.haptic"
+
         /** 键盘高度倍数的默认值（1.0 = 标准高度）。 */
         const val DEFAULT_KB_HEIGHT_SCALE = 1f
 
@@ -298,6 +314,14 @@ class ImeSettings(context: Context) {
          * 输入法服务和设置页都要用它——设置页的「清空已学词条」得删同一个文件。
          */
         const val USER_DICT_FILE = "user_dict.tsv"
+
+        /**
+         * 单字偏好文件名（放在应用私有目录里）。
+         *
+         * 跟用户词库并存但**不能合并**：那个是「拼音 → 词」，这个是「音节 → 字」，
+         * 一条记录只能属于其中一种，混著存会使两边的解析都变脆。
+         */
+        const val CHAR_PREF_FILE = "char_pref.tsv"
 
         const val KEY_ASR_ENABLED = "asr.enabled"
         const val KEY_ASR_ENDPOINT = "asr.endpoint"

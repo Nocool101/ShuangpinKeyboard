@@ -12,6 +12,7 @@ import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import com.shuangpin.engine.Display
 import com.shuangpin.engine.FinalLayout
 import com.shuangpin.engine.InputSession
@@ -244,6 +245,18 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             }
         }
 
+    /**
+     * **按键震动开关**。关掉之后一个都不震。
+     *
+     * 不靠 View 自带的 `isHapticFeedbackEnabled`：
+     * [performHapticFeedback] 检查的是**根 View**（`mAttachInfo.mRootView`）的那份设置，
+     * 不是键盘自己的——输法法的 window 根不是这个键盘，设了也未必管用。
+     * 这里自己判，确定。
+     *
+     * 改的是设置页的开关，**下次弹键盘生效**（服务常驻，不会为改设置重建）。
+     */
+    var hapticEnabled: Boolean = true
+
     /** 英文模式是否大写。 */
     var upperCase: Boolean = false
         set(value) {
@@ -308,6 +321,27 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     private val keys = mutableListOf<Key>()
     private var pressed: Key? = null
 
+    /**
+     * **按下时**命中的那颗键。
+     *
+     * 跟 [pressed] 分开：`pressed` 只管「画不画高亮和气泡」，手指一动就清掉；
+     * `downKey` 记的是这一下**真正按的是哪颗键**，抬手时拿它判要不要出字。
+     */
+    private var downKey: Key? = null
+
+    /**
+     * 手指移动多少（px）就算「动了」。
+     *
+     * 用系统的 `scaledTouchSlop`（约 8 dp），**不是**写死的 8 px：
+     * 8 px 在 560 dpi 上只有 2.3 dp（不到 0.5 mm），比真实手指按下的抖动小得多——
+     * 手指轻轻一挪就判成「滑了」，长按连删和语音会被误取消。
+     *
+     * Android 给触摸屏定的就是 scaledTouchSlop，这里没有理由比它更严。
+     * （用 getter 而不是常量：`ViewConfiguration` 需要 context，构造时才拿得到。）
+     */
+    private val TOUCH_SLOP: Float
+        get() = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
     // 退格键滑动手势
     private var swipeKey: Key? = null
     private var downX = 0f
@@ -353,7 +387,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             if (!pressActive || swiping || swiped) return
             caretMode = true
             caretSteps = 0
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (hapticEnabled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             invalidate()
         }
     }
@@ -457,6 +491,13 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         isFakeBoldText = true
     }
 
+    // ---- 按键预览气泡 ----
+    private val previewFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val previewText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+
     private data class Key(
         val id: String,
         val big: String,
@@ -464,7 +505,18 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val badge: String?,
         val rect: RectF,
         val kind: Kind,
-    )
+    ) {
+        /**
+         * **命中区**：点进这个矩形就算按到了这个键。
+         *
+         * 默认等于绘制区 [rect]。字母键会在 [inflateHitAreas] 里向四周扩**半个键缝**——
+         * 手指落在键与键之间的缝隙里时，仍然算按到了最近的那颗键。
+         *
+         * ⚠ 底栏的键**不扩**：发送/换行和退格之间那道空隙是特意留出来的（防误发），
+         * 一个像素都不能吃掉。
+         */
+        var hit: RectF = rect
+    }
 
     private enum class Kind { PINYIN, RAW, SPACE, BACKSPACE, MODE, ACTION }
 
@@ -542,6 +594,47 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             layoutBottomBar(pad, gap, bottomH, oneHand)
         }
         computeLetterArea()
+        inflateHitAreas(gap, rowGap)
+    }
+
+    /**
+     * 把字母键的**命中区**向键缝里外扩半个缝宽。
+     *
+     * ## 解决什么
+     *
+     * 键与键之间是有缝的（水平 4 dp / 垂直 6 dp）。老代码的命中判断是
+     * `rect.contains(x, y)`——手指落在缝里就**什么都不出**，用户以为没按到，
+     * 只能重按一次。缝有多宽，漏按的机会就有多大。
+     *
+     * ## 为什么扩「半个」
+     *
+     * 相邻两颗键各向缝里伸半格，命中区正好在中线**相接**、不重叠——
+     * 缝的正中间就是分界线。既填满了缝，又不会出现「谁在列表前面谁赢」的偏置。
+     *
+     * ## 只扩字母键
+     *
+     * 底栏（空格 / 退格 / 发送 / 换行）和单手模式那一列标点都不扩。
+     * 底栏的空隙是**功能性的**：退格和动作键之间留空，手指从退格滑过去才不会误发消息。
+     * （这条在 README 里是写死的产品约束。）
+     *
+     * @param gap    同一排里相邻键的水平缝宽
+     * @param rowGap 排与排之间的垂直缝高
+     */
+    private fun inflateHitAreas(gap: Float, rowGap: Float) {
+        val hx = gap / 2f
+        val hy = rowGap / 2f
+        for (k in keys) {
+            if (k.kind != Kind.PINYIN && k.kind != Kind.RAW) continue
+            // 占位用的空矩形（数字面板里那些）不能扩——扩了会在左上角 (0,0)
+            // 凭空长出一小块命中区，还会因为排在列表前面而被优先命中。
+            if (k.rect.width() <= 0f || k.rect.height() <= 0f) continue
+            k.hit = RectF(
+                k.rect.left - hx,
+                k.rect.top - hy,
+                k.rect.right + hx,
+                k.rect.bottom + hy,
+            )
+        }
     }
 
     /**
@@ -929,6 +1022,66 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         // 「挪拼音光标」模式**不画任何东西**：
         // 曾经在键盘顶上画过一条蓝条当提示，用户反馈「非常影响观感」。
         // 现在只靠一次震动 + 输入框里那个会动的光标告诉用户模式变了。
+
+        // 按下的键的预览气泡，画在**所有键之上**（最后画）。
+        pressed?.let { drawKeyPreview(canvas, it) }
+    }
+
+    /**
+     * 按下的键的**预览气泡**。
+     *
+     * ## 为什么要它
+     *
+     * 单手模式的键只有 25 dp 宽，手指按下去整个键就在指尖底下了，
+     * 用户根本看不见自己按到了哪一颗——按错了也不知道是什么时候错的。
+     * 气泡把「这一下按的是什么」放大到指尖上方，配合 [hapticFor] 的差异化震动，
+     * 才有「按对了没有」的即时反馈。
+     *
+     * ## 只给字母键
+     *
+     * 底栏的功能键（空格 / 退格 / 发送）字面本来够大，也不是拿来「确认键位」的；
+     * 气泡盖在那里只会挡视线。
+     *
+     * ## 位置
+     *
+     * 优先生在键的**上方**；顶排放不下就贴着键盘顶——那时它会自然地盖住那颗键本身。
+     * 这跟系统输入法的做法一致：按下时看到的是「放大的这块」，不是原来那块。
+     */
+    private fun drawKeyPreview(canvas: Canvas, key: Key) {
+        if (key.kind != Kind.PINYIN && key.kind != Kind.RAW) return
+        val face = if (key.kind == Kind.PINYIN) {
+            val s = session
+            val e = engine
+            if (s == null || e == null) null
+            else KeyboardFaces.forKey(e.scheme, s.stage, s.finals, key.id)
+        } else {
+            null
+        }
+        val rawLabel = face?.big ?: key.big
+        if (rawLabel.isEmpty()) return
+        // 键太窄时键面只显示第一个标签（「er/uan」→「er」），气泡跟着一致——
+        // 气泡要回答的是「我刚才按的是哪颗键」，不是把键位总表再列一遍。
+        val label = if (key.rect.width() < dp(28f)) rawLabel.substringBefore('/') else rawLabel
+        val dead = face?.dead ?: false
+
+        val w = (key.rect.width() * 1.5f).coerceAtLeast(dp(52f))
+        val h = dp(52f)
+        val left = (key.rect.centerX() - w / 2f)
+            .coerceIn(0f, (width - w).coerceAtLeast(0f))
+        val top = (key.rect.top - h - dp(6f)).coerceAtLeast(0f)
+        val box = RectF(left, top, left + w, top + h)
+
+        previewFill.color = if (dead) COLOR_DEAD_BG else COLOR_ACCENT
+        canvas.drawRoundRect(box, dp(11f), dp(11f), previewFill)
+
+        previewText.color = if (dead) COLOR_DEAD_TEXT else Color.WHITE
+        previewText.textSize = dp(24f)
+        val maxW = w - dp(10f)
+        while (previewText.measureText(label) > maxW && previewText.textSize > dp(10f)) {
+            previewText.textSize -= dp(0.5f)
+        }
+        val baseline = box.centerY() - (previewText.descent() + previewText.ascent()) / 2f
+        canvas.drawText(label, box.centerX(), baseline, previewText)
     }
 
     private fun drawPinyin(canvas: Canvas, key: Key) {
@@ -1114,14 +1267,79 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     // 触控
     // ------------------------------------------------------------------
 
+    /**
+     * 找到 (x, y) 命中的键。
+     *
+     * 用 [Key.hit] 而不是 [Key.rect]：字母键的命中区已经扩到键缝里了
+     * （见 [inflateHitAreas]）。外扩量正好是半个缝，相邻两键的命中区边界相接、
+     * 不重叠，所以不存在「先排的键赢」的偏置。
+     */
     private fun findKey(x: Float, y: Float): Key? =
-        keys.firstOrNull { it.rect.contains(x, y) }
+        keys.firstOrNull { it.hit.contains(x, y) }
+
+    /**
+     * 手指抬起来时，这一下算不算「按了 [key]」。
+     *
+     * 判据比原来的「抬起位置恰好还精确落在这颗键里」宽一点：
+     *
+     * - 抬起时仍在这颗键的命中区里 → 算（手指在键内挪了一点也算）；
+     * - 抬起落在**缝里**、但按下到抬起的位移不到 [TOUCH_SLOP] → 也算（微小抖动）；
+     * - 抬起落在**别的键**上 → 不算，避免把隔壁那个字母打出来。
+     *
+     * 这条是「按了没反应」的主要来源：真机上手指按下到抬起几乎一定有 1~2 mm 位移，
+     * 老逻辑要求「抬起那一刻还在这个键的绘制区里」，稍微一动这一下就白按了。
+     */
+    private fun shouldFire(key: Key?, x: Float, y: Float): Boolean {
+        if (key == null) return false
+        if (findKey(x, y) == key) return true
+        val dx = abs(x - downX)
+        val dy = abs(y - downY)
+        return dx <= TOUCH_SLOP && dy <= TOUCH_SLOP
+    }
+
+    /**
+     * 这个键现在是不是「按不了」的（键面画成灰色）。
+     *
+     * 韵母位上，接不上当前声母的键会变灰。用户常常没注意到变灰就直接按了，
+     * 所以这颗键的震动要重一档——让手指知道「这条路走不通」。
+     */
+    private fun isDeadKey(key: Key): Boolean {
+        if (key.kind != Kind.PINYIN) return false
+        val s = session ?: return false
+        val e = engine ?: return false
+        return KeyboardFaces.forKey(e.scheme, s.stage, s.finals, key.id).dead
+    }
+
+    /**
+     * 按键震动：**不同的键给不同的手感**。
+     *
+     * | 键 | 手感 | 为什么 |
+     * |---|---|---|
+     * | 画灰的键（当前按不了） | 重（`LONG_PRESS`） | 明确的「不对」信号——
+     * 韵母位按错时，用户往往没发现键已经变灰了 |
+     * | 韵母位 | 轻（`CLOCK_TICK`） | 按键密度比声母位高，每下都重震会很累 |
+     * | 底栏功能键 | 轻 | 不需要「确认按到」的强信号 |
+     * | 声母位 / 退格 | 标准（`KEYBOARD_TAP`） | 主战场，标准手感 |
+     */
+    private fun hapticFor(key: Key, dead: Boolean) {
+        if (!hapticEnabled) return
+        val constant = when {
+            dead -> HapticFeedbackConstants.LONG_PRESS
+            key.kind == Kind.PINYIN && session?.stage == InputStage.FINAL ->
+                HapticFeedbackConstants.CLOCK_TICK
+            key.kind == Kind.SPACE || key.kind == Kind.MODE || key.kind == Kind.ACTION ->
+                HapticFeedbackConstants.CLOCK_TICK
+            else -> HapticFeedbackConstants.KEYBOARD_TAP
+        }
+        performHapticFeedback(constant)
+    }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val key = findKey(event.x, event.y)
                 pressed = key
+                downKey = key
                 swipeKey = if (key?.kind == Kind.BACKSPACE) key else null
                 downX = event.x
                 downY = event.y
@@ -1148,7 +1366,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                 caretSteps = 0
                 pressActive = true
                 if (key != null) {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    hapticFor(key, dead = isDeadKey(key))
                     invalidate()
                 }
                 // 长按退格：先等一小会儿，没抬手就开始连删
@@ -1178,13 +1396,17 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val key = findKey(event.x, event.y)
-                if (key !== pressed) {
+                val dx = event.x - downX
+                val dy = event.y - downY
+                // 高亮/气泡：手指**动得够多**才取消。
+                //
+                // 以前是「手指不在按下时那颗键上就取消」——1 px 抖动跨过键边界
+                // 高亮就灭了，这一下看着像没按到。改成按位移判，跟
+                // [shouldFire] 的容差保持一致。
+                if (pressed != null && (abs(dx) > TOUCH_SLOP || abs(dy) > TOUCH_SLOP)) {
                     pressed = null
                     invalidate()
                 }
-                val dx = event.x - downX
-                val dy = event.y - downY
                 // 手指一动就取消「长按连删」和「按住说话」——
                 // 否则用户慢慢往下滑的时候，连删/录音已经先开始了，
                 // 滑动手势再触发一次，删掉的/录到的都不是他想要的那一段。
@@ -1269,7 +1491,10 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_UP -> {
-                val key = pressed
+                // 用**按下时**那颗键来判，不是抬起那一刻手上压着的。
+                // （[pressed] 在手指一动时就会被清掉，它只管高亮。）
+                val key = downKey
+                downKey = null
                 pressed = null
                 stopRepeat()
                 // 「按住说话」的装填是**延迟**问的：手指一抬就必须撤掉，
@@ -1297,7 +1522,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                         listener?.onVoiceStop()
                     } else {
                         // 没到阈值就松手了 —— 那是普通的空格
-                        if (key != null && findKey(event.x, event.y) == key) {
+                        if (key != null && shouldFire(key, event.x, event.y)) {
                             fire(key)
                             performClick()
                         }
@@ -1317,7 +1542,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                         listener?.onUndo()
                     }
                     performClick()
-                } else if (key != null && findKey(event.x, event.y) == key) {
+                } else if (key != null && shouldFire(key, event.x, event.y)) {
                     fire(key)
                     performClick()
                 }
@@ -1329,6 +1554,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
 
             MotionEvent.ACTION_CANCEL -> {
                 pressed = null
+                downKey = null
                 swipeKey = null
                 swiped = false
                 swipeEligible = false
@@ -1469,12 +1695,6 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         /** 退格键纵向滑动触发阈值（px）。 */
         private const val SWIPE_THRESHOLD = 60f
 
-        /**
-         * 手指移动多少（px）就算「动了」（px，不是 dp）。
-         *
-         * 超过这个距离就取消长按连删——用户是在滑，不是在长按。
-         */
-        private const val TOUCH_SLOP = 8f
 
         /**
          * 候选滑动的触发阈值（dp）。

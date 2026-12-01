@@ -22,6 +22,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.shuangpin.engine.AsrProtocol
+import com.shuangpin.engine.FileCharPreference
 import com.shuangpin.engine.FileUserDict
 import com.shuangpin.engine.LexemeClient
 import com.shuangpin.engine.LexemeRequest
@@ -289,6 +290,16 @@ class SettingsActivity : Activity() {
             }
         }
         root.addView(finalGroup)
+
+        root.addView(sectionTitle("按键震动"))
+        root.addView(
+            switchRow(
+                "按键时震动",
+                "震动是「按对了没有」的即时反馈：按到画灰的键（当前声母接不上的韵母）会震得更重。\n" +
+                    "关掉之后所有按键都不震。改完下次弹键盘生效。",
+                settings.hapticEnabled,
+            ) { settings.hapticEnabled = it }
+        )
     }
 
     /**
@@ -301,13 +312,21 @@ class SettingsActivity : Activity() {
         root.addView(
             hint(
                 "你打过的词会记在这台设备上——词库里根本没有的也行（比如「炼气士」），\n" +
-                    "下次打同样的拼音，它就排在候选栏第一位。"
+                    "下次打同样的拼音，它就排在候选栏第一位。\n" +
+                    "你主动挑过的单字也会记下来（名字里的怪字、游戏里的单字技能）：\n" +
+                    "下次同一个音节，那个字先出现在候选栏里。"
             )
         )
         val count = userDictEntryCount()
+        val charCount = charPrefEntryCount()
         root.addView(
             TextView(this).apply {
-                text = if (count > 0) "当前已学 $count 个词" else "还没有学到词"
+                text = when {
+                    count > 0 && charCount > 0 -> "当前已学 $count 个词、$charCount 条单字偏好"
+                    count > 0 -> "当前已学 $count 个词"
+                    charCount > 0 -> "当前有 $charCount 条单字偏好"
+                    else -> "还没有学到词"
+                }
                 textSize = 14f
                 setTextColor(Color.parseColor("#5B6472"))
                 setPadding(0, dp(6), 0, dp(4))
@@ -316,10 +335,11 @@ class SettingsActivity : Activity() {
         root.addView(
             Button(this).apply {
                 text = "清空已学词条"
-                isEnabled = count > 0
+                isEnabled = count > 0 || charCount > 0
                 setOnClickListener {
                     try {
                         userDictFile().delete()
+                        charPrefFile().delete()
                     } catch (ignored: Throwable) {
                         // 删不掉就算了，下一次启动时它会被空库覆盖
                     }
@@ -334,9 +354,19 @@ class SettingsActivity : Activity() {
     /** 用户词库文件。跟输入法服务用的是同一个路径。 */
     private fun userDictFile(): File = File(filesDir, ImeSettings.USER_DICT_FILE)
 
+    /** 单字偏好文件。跟输入法服务用的是同一个路径。 */
+    private fun charPrefFile(): File = File(filesDir, ImeSettings.CHAR_PREF_FILE)
+
     /** 已学的词条数。文件很小，读一下不费劲。 */
     private fun userDictEntryCount(): Int = try {
         FileUserDict(userDictFile()).size
+    } catch (ignored: Throwable) {
+        0
+    }
+
+    /** 单字偏好条数。 */
+    private fun charPrefEntryCount(): Int = try {
+        FileCharPreference(charPrefFile()).size
     } catch (ignored: Throwable) {
         0
     }
