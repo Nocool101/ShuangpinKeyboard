@@ -244,11 +244,36 @@ iu   ei    e er/uan üe un/ün  u    i    o    ie      ← 灰
 
 按住空格说话，松手停止。需要在设置里配好识别接口并授予录音权限。
 
+接口分四类，设置页里选「识别服务商」：
+
+| 服务商 | 接口形态 | 对应预设 |
+|---|---|---|
+| OpenAI 兼容 | HTTP multipart | OpenAI 兼容 |
+| MiniMax | HTTP multipart（形状同 OpenAI，路径不同） | MiniMax |
+| 通用 | HTTP JSON（base64 音频 + `sample_rate`） | 通用 JSON |
+| 火山方舟 Agent Plan | WebSocket + 二进制帧 | 火山方舟 Agent Plan |
+
+**火山方舟 Agent Plan** 只有 WebSocket 语音识别，没有 `/v1/audio/transcriptions` 那种 HTTP 接口。设置页里这样填：
+
+- 识别接口地址：`wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream`
+- 识别模型名：`doubao-seed-asr-2.0`（只作记录，请求体里固定发 `bigmodel`）
+- 资源 ID：`volc.seedasr.sauc.duration`
+- API Key：Agent Plan 控制台里的专属 key（`ark-…`），**不是方舟普通 API Key**
+- 语言：`zh-CN`；**留空**则自动区分普通话和粤语、四川话等方言
+
+前提是套餐里 `doubao-seed-asr-2.0` 的「抵扣」已经打开，否则服务端会回 `45000030`。计费 450 AFP/小时，Small 档 2 万 AFP 约 44 小时/月，没有 5 小时/周限额。
+
+`bigmodel_nostream` 是「一次发完、统一返回」：录音时不建连，松手后才把整段 PCM 按 200 ms 分块发过去，最后一帧序号取负。
+
+设置页里的「边说边出字」（默认开）会改用双流端点 `bigmodel_async`：录音时就建连，每 100 ms 发一帧，服务端每几百毫秒回一次**累积文本**，输入法把它写进预编辑区，边说边看到字；松手后发结束帧，拿到最终结果再定稿。地址栏里写 `nostream` 就行，开关会自动换。关掉开关就走上面那条一次性的路子。
+
+这两种形态跟前三类 HTTP 都不一样，协议细节在 `VolcAsrProtocol`。
+
 ---
 
 ## 装
 
-Releases 里有打包好的 APK（[v0.0.5](https://github.com/Nocool101/ShuangpinKeyboard/releases)），也可以自己编。
+Releases 里有打包好的 APK（[v0.0.6](https://github.com/Nocool101/ShuangpinKeyboard/releases)），也可以自己编。
 
 ```powershell
 adb install -r app-debug.apk

@@ -154,6 +154,7 @@ class ImeSettings(context: Context) {
      *
      * - OpenAI 兼容：`.../v1/audio/transcriptions`
      * - MiniMax：`https://api.minimax.cn/v1/speech_to_text`
+     * - 火山方舟 Agent Plan：`wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream`
      */
     var asrEndpoint: String
         get() = prefs.getString(KEY_ASR_ENDPOINT, "") ?: ""
@@ -164,6 +165,7 @@ class ImeSettings(context: Context) {
      *
      * - `multipart`：OpenAI 兼容与 MiniMax 都是这个（字段 `model` + `file`）
      * - `json`：通用 JSON，base64 音频 + `sample_rate`
+     * - `volc-ws`：火山方舟 Agent Plan，WebSocket + 二进制帧
      * - `auto`：按地址自动判断（老配置用的默认，够用但不精确）
      *
      * 为什么要有它：**MiniMax 的形状跟 OpenAI 一模一样，只是路径不同**
@@ -188,6 +190,26 @@ class ImeSettings(context: Context) {
     var asrLanguage: String
         get() = prefs.getString(KEY_ASR_LANGUAGE, "zh") ?: "zh"
         set(v) = prefs.edit().putString(KEY_ASR_LANGUAGE, v.trim()).apply()
+
+    /**
+     * 火山方舟的资源 ID（别的服务商不用填）。
+     *
+     * **不是模型名**——模型名填 `doubao-seed-asr-2.0`，资源 ID 填
+     * `volc.seedasr.sauc.duration`（小时版）。留空时引擎用这个默认值。
+     */
+    var asrResourceId: String
+        get() = prefs.getString(KEY_ASR_RESOURCE_ID, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_ASR_RESOURCE_ID, v.trim()).apply()
+
+    /**
+     * 要不要边说边出字（只对火山方舟有效）。
+     *
+     * 默认开：说话过程中把识别到的字实时写进输入框。
+     * 关掉后走 `bigmodel_nostream`——说完才出字，但最终结果最准。
+     */
+    var asrStreaming: Boolean
+        get() = prefs.getBoolean(KEY_ASR_STREAMING, true)
+        set(v) = prefs.edit().putBoolean(KEY_ASR_STREAMING, v).apply()
 
     // ------------------------------------------------------------------
     // 自动纠错
@@ -329,6 +351,8 @@ class ImeSettings(context: Context) {
         const val KEY_ASR_MODEL = "asr.model"
         const val KEY_ASR_API_KEY = "asr.apiKey"
         const val KEY_ASR_LANGUAGE = "asr.language"
+        const val KEY_ASR_RESOURCE_ID = "asr.resourceId"
+        const val KEY_ASR_STREAMING = "asr.streaming"
 
         const val KEY_CORRECT_ENABLED = "correct.enabled"
         const val KEY_CORRECT_AUTO = "correct.autoApply"

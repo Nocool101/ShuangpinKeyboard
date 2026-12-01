@@ -22,12 +22,14 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.shuangpin.engine.AsrProtocol
+import com.shuangpin.engine.VolcAsrProtocol
 import com.shuangpin.engine.FileCharPreference
 import com.shuangpin.engine.FileUserDict
 import com.shuangpin.engine.LexemeClient
 import com.shuangpin.engine.LexemeRequest
 import com.shuangpin.ime.voice.AsrConfig
 import com.shuangpin.ime.voice.HttpAsrEngine
+import com.shuangpin.ime.voice.VolcAsrEngine
 import java.io.File
 
 /**
@@ -54,6 +56,7 @@ class SettingsActivity : Activity() {
     private var asrModel: EditText? = null
     private var asrApiKey: EditText? = null
     private var asrLanguage: EditText? = null
+    private var asrResourceId: EditText? = null
 
     /** 录音权限状态那行文本的 id（运行时生成，不能写死）。 */
     private val permStateViewId = View.generateViewId()
@@ -481,6 +484,14 @@ class SettingsActivity : Activity() {
                 settings.voiceEnabled,
             ) { settings.voiceEnabled = it }
         )
+        root.addView(
+            switchRow(
+                "边说边出字",
+                "火山方舟专用：说话时就把识别到的字实时写进输入框（自动用 bigmodel_async）。\n" +
+                    "关掉后说完再一次性出字（bigmodel_nostream），最终结果略准。",
+                settings.asrStreaming,
+            ) { settings.asrStreaming = it }
+        )
 
         // 老配置是按地址猜上传方式的。地址是 MiniMax 的 speech_to_text 时，
         // 说明它本来就该走 multipart —— 直接归位，省得用户再填一遍。
@@ -516,8 +527,14 @@ class SettingsActivity : Activity() {
             settings.asrEndpoint,
             "https://…/v1/audio/transcriptions",
         ).also { asrEndpoint = it }
-        val model = textRow(root, "识别模型名", settings.asrModel, "例如 whisper-1 / paraformer")
+        val model = textRow(root, "识别模型名", settings.asrModel, "例如 whisper-1 / paraformer / doubao-seed-asr-2.0")
             .also { asrModel = it }
+        val resourceId = textRow(
+            root,
+            "资源 ID（火山专用，别的服务商不用改）",
+            settings.asrResourceId.ifBlank { VolcAsrProtocol.RESOURCE_ID },
+            VolcAsrProtocol.RESOURCE_ID,
+        ).also { asrResourceId = it }
         val apiKey = textRow(root, "API Key", settings.asrApiKey, "没有就留空", password = true)
             .also { asrApiKey = it }
         val language = textRow(root, "语言", settings.asrLanguage, "zh")
@@ -535,6 +552,13 @@ class SettingsActivity : Activity() {
                 settings.asrModel = preset.model
                 endpoint.setText(preset.endpoint)
                 model.setText(preset.model)
+            }
+            // 语言跟着预设走：火山要 zh-CN（留空也行），OpenAI 兼容那边习惯 zh。
+            // 用户自己填过的其他语种不动。
+            val curLang = settings.asrLanguage
+            if (curLang.isBlank() || ASR_PRESETS.any { it.language == curLang }) {
+                settings.asrLanguage = preset.language
+                language.setText(preset.language)
             }
         }
 
@@ -581,20 +605,38 @@ class SettingsActivity : Activity() {
             apiKey = settings.asrApiKey,
             language = settings.asrLanguage,
             protocol = settings.asrProtocol,
+            resourceId = settings.asrResourceId,
+            // 自检走一次性的那条链路（不管流式开关开没开）
+            streaming = false,
         )
         if (!cfg.isUsable) {
-            Toast.makeText(this, "先填识别接口地址", Toast.LENGTH_SHORT).show()
+            val why = if (cfg.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+                "先填识别接口地址和 Agent Plan 的专属 API Key"
+            } else {
+                "先填识别接口地址"
+            }
+            Toast.makeText(this, why, Toast.LENGTH_SHORT).show()
             return
         }
         Toast.makeText(this, "正在测试…", Toast.LENGTH_SHORT).show()
-        HttpAsrEngine(cfg) { }.testConnection { error ->
+        val onDone: (String?) -> Unit = { error ->
             runOnUiThread {
                 if (error == null) {
-                    Toast.makeText(this, "连接正常：地址、key、模型名都对", Toast.LENGTH_LONG).show()
+                    val what = if (cfg.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+                        "连接正常：端点、key、资源 ID 都对（静音没出字是正常的）"
+                    } else {
+                        "连接正常：地址、key、模型名都对"
+                    }
+                    Toast.makeText(this, what, Toast.LENGTH_LONG).show()
                 } else {
                     Toast.makeText(this, "连不上：$error", Toast.LENGTH_LONG).show()
                 }
             }
+        }
+        if (cfg.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+            VolcAsrEngine(cfg, onResult = { }).testConnection(onDone)
+        } else {
+            HttpAsrEngine(cfg) { }.testConnection(onDone)
         }
     }
 
@@ -661,6 +703,7 @@ class SettingsActivity : Activity() {
         asrModel?.let { settings.asrModel = it.text.toString() }
         asrApiKey?.let { settings.asrApiKey = it.text.toString() }
         asrLanguage?.let { settings.asrLanguage = it.text.toString() }
+        asrResourceId?.let { settings.asrResourceId = it.text.toString() }
     }
 
     private fun saveCloud(
@@ -898,25 +941,40 @@ class SettingsActivity : Activity() {
             val protocol: String,
             val endpoint: String,
             val model: String,
+            val language: String = "zh",
         )
 
         /**
-         * 三个预设。
+         * 预设。
          *
          * **MiniMax 必须单独列出来**：它的形状跟 OpenAI 一样（multipart），
          * 只是路径是 `/v1/speech_to_text` 而不是 `/v1/audio/transcriptions`。
          * 靠地址猜协议会把 MiniMax 判成 JSON 模式，对方直接回 400。
+         *
+         * **火山必须单独列出来**：它根本没有 HTTP 接口，是 WebSocket + 二进制帧，
+         * 而且鉴权头、资源 ID 都跟 HTTP 那几家不同（见 VolcAsrProtocol）。
          */
         private val ASR_PRESETS = listOf(
             AsrPreset("OpenAI 兼容（…/v1/audio/transcriptions）", AsrProtocol.PROTOCOL_AUTO, "", ""),
             AsrPreset("MiniMax（api.minimax.cn/v1/speech_to_text）", AsrProtocol.PROTOCOL_MULTIPART,
                 "https://api.minimax.cn/v1/speech_to_text", "asr-1.0"),
+            AsrPreset(
+                "火山方舟 Agent Plan（WebSocket）",
+                AsrProtocol.PROTOCOL_VOLC_WS,
+                VolcAsrProtocol.DEFAULT_ENDPOINT,
+                "doubao-seed-asr-2.0",
+                "zh-CN",
+            ),
             AsrPreset("通用 JSON（base64 + sample_rate）", AsrProtocol.PROTOCOL_JSON, "", ""),
         )
 
         private const val ASR_PRESET_HINT =
-            "语音识别用的是**另一个接口**，不是上面那个大模型地址。填错地址对方会回 404：\n" +
+            "语音识别用的是另一个接口，不是上面那个大模型地址。填错地址对方会回 404：\n" +
                 "· OpenAI 兼容：https://…/v1/audio/transcriptions\n" +
-                "· MiniMax：https://api.minimax.cn/v1/speech_to_text（模型 asr-1.0）"
+                "· MiniMax：https://api.minimax.cn/v1/speech_to_text（模型 asr-1.0）\n" +
+                "· 火山方舟 Agent Plan：wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream\n" +
+                "  key 用 Agent Plan 的专属 key（ark-…），资源 ID 填 volc.seedasr.sauc.duration；" +
+                "语音模型要先在控制台把抵扣打开\n" +
+                "  地址里写 nostream 就行：打开「边说边出字」时引擎会自动换成 async"
     }
 }

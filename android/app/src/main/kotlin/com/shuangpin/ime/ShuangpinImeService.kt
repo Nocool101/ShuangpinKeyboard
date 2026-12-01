@@ -457,6 +457,14 @@ class ShuangpinImeService : InputMethodService() {
      */
     private var hasComposing: Boolean = false
 
+    /**
+     * 预编辑区现在是**语音**在占着（流式中间结果直接写进去了）。
+     *
+     * 拼音那边的 `refresh()` 看到这个为 true 就不要动预编辑区，
+     * 否则一次候选栏刷新就会把已经说出来的字清掉。
+     */
+    private var voiceComposing: Boolean = false
+
     /** 当前已设置的输入法窗口高度（px），用来避免重复 relayout。 */
     private var windowHeightPx: Int = 0
 
@@ -513,8 +521,14 @@ class ShuangpinImeService : InputMethodService() {
             onText = { text ->
                 mainHandler.post { commitVoiceText(text) }
             },
+            onPartial = { text ->
+                // 流式中间结果：边说边写进预编辑区
+                mainHandler.post { showVoicePartial(text) }
+            },
             onError = { msg ->
                 mainHandler.post {
+                    voiceComposing = false
+                    clearComposing()
                     voiceState = VoiceController.State.IDLE
                     renderCandidates()
                     android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
@@ -871,6 +885,9 @@ class ShuangpinImeService : InputMethodService() {
         applyKeyLayout()
         kb.listener = object : ShuangpinKeyboardView.Listener {
             override fun onPinyinKey(key: String) {
+                // 录音时误触字母：丢掉。语音正在往预编辑区写字，
+                // 拼音这时候挤进来会和语音内容打架（刷新还会被 voiceComposing 挡住）
+                if (voice?.isRecording == true) return
                 session.pressKey(key)
                 // 新一轮输入：逐字修改的结果作废（候选全变了，改了也没意义）
                 charEdits.clear()
@@ -888,6 +905,7 @@ class ShuangpinImeService : InputMethodService() {
             }
 
             override fun onRawChar(text: String) {
+                if (voice?.isRecording == true) return
                 // 数字/符号/英文**直接上屏**，不用再按一次空格。
                 // 双拼的中文输入要靠空格确认整句，但这些字符没有「候选」可言，
                 // 按一下才上屏太反直觉（用户反馈「必须按一下空格键，否则不能上屏」）。
@@ -956,6 +974,7 @@ class ShuangpinImeService : InputMethodService() {
 
             override fun onVoiceCancel() {
                 voice?.cancel()
+                clearVoicePartial()
             }
         }
         keyboard = kb
@@ -1257,6 +1276,7 @@ class ShuangpinImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         session.clear()
         lastComposingText = null
+        voiceComposing = false
         // 键盘要收起来了，候选栏里的联想也就没有意义了
         resetLexeme()
         if (hasComposing) {
@@ -1282,7 +1302,9 @@ class ShuangpinImeService : InputMethodService() {
         val text = composing
         // **内容没变就别再 setComposingText**：一调宿主的光标就被顶到末尾，
         // 用户在拼音中间点出来的光标位置会丢（点拼音改错字全靠它）。
-        if (text != lastComposingText) {
+        if (voiceComposing) {
+            // 语音直接占着预编辑区，这里别拿拼音的空串把它清掉
+        } else if (text != lastComposingText) {
             if (text.isNotEmpty()) {
                 // ⚠ 光标参数**只能传 1**。
                 // 这个参数的本意是「光标停在预编辑区的第几个字符」，
@@ -3665,6 +3687,8 @@ class ShuangpinImeService : InputMethodService() {
             apiKey = s.asrApiKey,
             language = s.asrLanguage,
             protocol = s.asrProtocol,
+            resourceId = s.asrResourceId,
+            streaming = s.asrStreaming,
         )
         voice?.start(cfg)
     }
@@ -3672,8 +3696,16 @@ class ShuangpinImeService : InputMethodService() {
     /** 识别结果上屏。 */
     private fun commitVoiceText(text: String) {
         val t = text.trim()
-        if (t.isEmpty()) return
+        if (t.isEmpty()) {
+            // 流式可能已经在预编辑区写了半截，最后什么都没识别出来：擦掉
+            voiceComposing = false
+            clearComposing()
+            return
+        }
+        voiceComposing = false
+        hasComposing = false
         val ic = currentInputConnection ?: return
+        // 流式时预编辑区里已经有半截文字，commitText 会把它们替换成最终版本
         ic.commitText(t, 1)
         noteCommitted(t)
         // 语音没有拼音，上下文接不上
@@ -3682,6 +3714,30 @@ class ShuangpinImeService : InputMethodService() {
         localNextWords = emptyList()
         pushUndo(t)
         refresh()
+    }
+
+    /**
+     * 流式语音的中间结果：直接写进预编辑区，用户边说边看到字。
+     *
+     * 不经过拼音那套 `composing`/`refresh()`——语音文本不参与拼音引擎，
+     * 服务端每次给的是**累积整句**，直接整段替换就行。
+     */
+    private fun showVoicePartial(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        // 已经松手/取消了：迟到的中间结果不要再往输入框里写
+        if (voice?.isBusy != true) return
+        val ic = currentInputConnection ?: return
+        ic.setComposingText(t, 1)
+        voiceComposing = true
+        hasComposing = true
+    }
+
+    /** 取消这次语音：把已经写进预编辑区的半截文字抹掉。 */
+    private fun clearVoicePartial() {
+        if (!voiceComposing) return
+        voiceComposing = false
+        clearComposing()
     }
 
     /**

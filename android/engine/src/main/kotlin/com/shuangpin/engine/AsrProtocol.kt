@@ -34,6 +34,14 @@ object AsrProtocol {
     const val PROTOCOL_JSON = "json"
 
     /**
+     * 火山方舟 Agent Plan：WebSocket + 自定义二进制帧。
+     *
+     * 它**不走这里**（[uploadFor] 只服务于 HTTP 引擎），常量放在这里是为了让
+     * 设置页、`ImeSettings`、语音控制器都用同一个字符串（见 [VolcAsrProtocol]）。
+     */
+    const val PROTOCOL_VOLC_WS = VolcAsrProtocol.PROTOCOL
+
+    /**
      * 该用哪种上传方式。
      *
      * ## 为什么不能只靠地址猜

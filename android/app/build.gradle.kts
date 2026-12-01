@@ -16,9 +16,9 @@ android {
         applicationId = "com.shuangpin.ime"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        // 第五个发布版 v0.0.5（发布包放在 发布版/v0.0.5/）
-        versionName = "0.0.5"
+        versionCode = 6
+        // 第六个发布版 v0.0.6（发布包放在 发布版/v0.0.6/）
+        versionName = "0.0.6"
 
         // 端侧重排模型用 ONNX Runtime。
         // onnxruntime-mobile 是精简版（整包 6.9 MB），全量 AAR 有 50 MB，装不下。
@@ -58,4 +58,8 @@ dependencies {
     // 代价是 APK 变大——上游的做法是自己编译只含 27 个算子的精简 ORT（1.5 MB），
     // 那需要一套我们暂时没有的工具链。
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
+
+    // 语音引擎的流式行为（线程、队列、结束帧）只有真连服务端才能验证，
+    // 这类用例默认跳过，靠 VOLC_ASR_KEY / VOLC_ASR_AUDIO 才跑。
+    testImplementation("junit:junit:4.13.2")
 }

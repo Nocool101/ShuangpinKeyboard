@@ -1,6 +1,7 @@
 package com.shuangpin.ime.voice
 
 import com.shuangpin.engine.AsrProtocol
+import com.shuangpin.engine.VolcAsrProtocol
 
 /**
  * 语音识别结果。
@@ -239,13 +240,33 @@ data class AsrConfig(
     val apiKey: String,
     val language: String,
     /**
-     * 接口形态：`multipart` / `json` / `auto`。
+     * 接口形态：`multipart` / `json` / `volc-ws`。
      *
      * **不能省**：MiniMax 的形状跟 OpenAI 一样（multipart），只是路径是
      * `/v1/speech_to_text`。靠地址猜协议会把 MiniMax 误判成 JSON，对方回 400。
+     * `volc-ws` 是火山方舟 Agent Plan 的 WebSocket 形态，走另一套引擎。
      */
     val protocol: String = AsrProtocol.PROTOCOL_AUTO,
+
+    /**
+     * 火山专用的资源 ID（别的服务商忽略）。
+     *
+     * **不是模型名**：模型是 `doubao-seed-asr-2.0`，资源 ID 是
+     * `volc.seedasr.sauc.duration`（小时版）。写错了对方会报资源不存在。
+     */
+    val resourceId: String = VolcAsrProtocol.RESOURCE_ID,
+
+    /**
+     * 要不要边说边出字（只对火山方舟有效）。
+     *
+     * 打开：`bigmodel_async`，录音时就建连、边录边发，中间结果写进预编辑区。
+     * 关闭：`bigmodel_nostream`，说完再一次性返回。别的服务商忽略这个开关。
+     */
+    val streaming: Boolean = false,
 ) {
     /** 能不能用。 */
-    val isUsable: Boolean get() = endpoint.isNotBlank()
+    val isUsable: Boolean
+        get() = endpoint.isNotBlank() &&
+            // 火山没有 key 会在握手阶段被拒，提前告诉用户比等 401 强
+            (protocol != AsrProtocol.PROTOCOL_VOLC_WS || apiKey.isNotBlank())
 }

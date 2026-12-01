@@ -3,6 +3,7 @@ package com.shuangpin.ime.voice
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.shuangpin.engine.AsrProtocol
 
 /**
  * 语音输入的流程控制。
@@ -26,6 +27,8 @@ class VoiceController(
     private val onText: (String) -> Unit,
     /** 出错。 */
     private val onError: (String) -> Unit,
+    /** 流式中间结果（累积文本）；没开流式的服务商不会调。 */
+    private val onPartial: (String) -> Unit = {},
 ) {
 
     /** 语音的状态。 */
@@ -44,7 +47,7 @@ class VoiceController(
     private val recorder = AudioRecorder()
 
     @Volatile
-    private var engine: HttpAsrEngine? = null
+    private var engine: AsrEngine? = null
 
     @Volatile
     var state: State = State.IDLE
@@ -63,10 +66,15 @@ class VoiceController(
     fun start(config: AsrConfig): Boolean {
         if (isBusy) return false
         if (!config.isUsable) {
-            onError("没填语音识别接口地址，去设置里配一下")
+            val why = if (config.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+                "火山方舟的语音要填 Agent Plan 的专属 API Key，去设置里配一下"
+            } else {
+                "没填语音识别接口地址，去设置里配一下"
+            }
+            onError(why)
             return false
         }
-        val e = HttpAsrEngine(config) { result ->
+        val onResult: (AsrResult) -> Unit = { result ->
             main.post {
                 state = State.IDLE
                 // **必须通知出去**：不通知的话界面会一直停在「识别中…」
@@ -77,6 +85,15 @@ class VoiceController(
                     onError(result.error ?: "识别失败")
                 }
             }
+        }
+        // 火山方舟 Agent Plan 走 WebSocket + 二进制帧，其余走 HTTP 一次性上传。
+        val onEnginePartial: (String) -> Unit = { partial ->
+            main.post { onPartial(partial) }
+        }
+        val e: AsrEngine = if (config.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+            VolcAsrEngine(config, onResult, onEnginePartial)
+        } else {
+            HttpAsrEngine(config, onResult)
         }
         engine = e
 
