@@ -141,7 +141,47 @@ class TyposTest {
     @Test
     fun `纠错候选带着档位出来`() {
         val c = corrections("men", "sui")
-        assertTrue(c.all { it.tier == Typos.TIER_NEAR || it.tier == Typos.TIER_WIDE })
+        assertTrue(c.all { it.tier in Typos.TIER_NEAR..Typos.TIER_WIDE_INITIAL })
+    }
+
+    @Test
+    fun `声母按错键也能纠出来`() {
+        // 「you nv bie」想打「有区别」，声母 q 按成了 n。
+        // 这一类原来在任何近音组里都不存在——评测集里一直是 0%（已知盲区）。
+        //
+        // 换声母变体得到 "youqubie"（有区别 59 分），而原串 "younvbie"
+        // 在词库里根本没有。
+        val c = corrections("you", "nv", "bie")
+        assertTrue("声母按错也该纠，实际 $c", c.any { it.word == "有区别" })
+        assertEquals(
+            "它属于换声母那一档",
+            Typos.TIER_WIDE_INITIAL,
+            c.first { it.word == "有区别" }.tier,
+        )
+    }
+
+    @Test
+    fun `换声母变体包含同韵母的所有合法声母`() {
+        val alts = Typos.tieredAlternatives(
+            engine.table, "nv", wide = false, wideInitial = true,
+        )
+        assertTrue("应该换出 qu：$alts", alts.any { it.syllable == "qu" })
+        assertTrue("应该换出 ju：$alts", alts.any { it.syllable == "ju" })
+        assertEquals(
+            "换声母属于它自己那一档",
+            Typos.TIER_WIDE_INITIAL,
+            alts.first { it.syllable == "qu" }.tier,
+        )
+    }
+
+    @Test
+    fun `换声母那一档的惩罚比换韵母重`() {
+        // 换声母能撞上的高频假词多得多（「he」能撞出「的」「了」「个」），
+        // 所以它必须比换韵母那一档排得靠后。
+        assertTrue(
+            "换声母的惩罚应该比换韵母重",
+            Typos.BONUS_WIDE_INITIAL > Typos.TIER_BONUS * Typos.TIER_WIDE,
+        )
     }
 
     @Test

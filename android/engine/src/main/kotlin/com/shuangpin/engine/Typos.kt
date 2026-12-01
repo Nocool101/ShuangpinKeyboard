@@ -38,15 +38,19 @@ package com.shuangpin.engine
  *
  * ## 档位：近音组优先，宽规则靠后
  *
- * 变体分两档：
+ * 变体分三档：
  * - **档位 0（近音组）**：上面两组近音替换。**用户真打错时，错的大概率就是这几组之一**——
  *   因为这些是双拼用户最容易记混的键。
- * - **档位 1（宽规则）**：同声母换**任意**韵母。手滑按错韵母键才会走到这一档，
+ * - **档位 1（宽规则·换韵母）**：同声母换**任意**韵母。手滑按错韵母键才会走到这一档，
  *   可能性比近音组低得多，所以排序时排在后面（见 [TIER_BONUS]）。
+ * - **档位 2（宽规则·换声母）**：同韵母换**任意**声母。它总是启用（不看「原串查无此词」），
+ *   变体最多、最容易撞上高频假词，所以惩罚最重（[BONUS_WIDE_INITIAL]）。
+ *   原来声母那一侧完全没做，评测集里「声母按错键」一直是 0%（已知盲区）。
  *
- * 实测（`TyposEvalTest`，评测集 290 条）：
+ * 实测（`TyposEvalTest`，评测集 230 条）：
  * - 只按词频排序：近声母类 top1 66.7%、近韵母类 62.9%
- * - 加上档位加分：**近声母类 79.2%、近韵母类 75.9%**，而**误报率一点没涨**
+ * - 加上档位加分：**近声母类 76.7%、近韵母类 70.0%**，而**误报率一点没涨**；
+ *   加上换声母之后「声母按错键」从 0% 到 **25%**，其余三类零回归，合计 top1 67.0%。
  *
  * 换句话说：候选生成的范围不变，只把「更可能的那一档」往前挪。
  */
@@ -70,6 +74,17 @@ object Typos {
     const val TIER_WIDE = 1
 
     /**
+     * 档位：宽规则第二条——**同韵母换任意声母**（手滑按错声母键的兜底）。
+     *
+     * 单独一档而不是并进 [TIER_WIDE]，因为它产生的变体多（23 个声母）、
+     * 撞上高频假词的机会也多：`he` 换声母会撞出「的」「了」「个」这些超高频字，
+     * 12 分的惩罚根本压不住——实测把所有类的 top1 拉低了 2~6 个百分点。
+     *
+     * 2 档 = 惩罚 24 分（词频差约 164 倍），再加 [WIDE_MARGIN] 的准入门槛。
+     */
+    const val TIER_WIDE_INITIAL = 2
+
+    /**
      * **近音组变体的排序加分**。
      *
      * 排序分 = `词频分 - TIER_BONUS * 档位`。
@@ -80,6 +95,16 @@ object Typos {
      * 把真正更常用的宽规则候选（用户就是按错了韵母键）也一起压下去。
      */
     const val TIER_BONUS = 12
+
+    /**
+     * **[TIER_WIDE_INITIAL] 的排序惩罚**（不是「12 × 档位」，单独给）。
+     *
+     * 实测：只给 12×2=24 时，「韵母按错键」那一类会掉 2 个百分点——
+     * 正确词由换韵母那一档给出，却被换声母撞出的高频假词压下去了。
+     * 提到 36 之后那类回到基线，而「声母按错键」的命中不降（同一档内部按分数排，
+     * 惩罚对它们都一样）。
+     */
+    const val BONUS_WIDE_INITIAL = 36
 
     /**
      * **宽规则是否始终启用**。
@@ -94,12 +119,21 @@ object Typos {
     const val WIDE_ALWAYS = false
 
     /**
-     * **宽规则变体的准入门槛**（只在 [WIDE_ALWAYS] 打开时生效）。
+     * **宽规则变体的准入门槛**。
      *
      * 宽规则变体比近音组「更可能是错的」，所以门槛要更高：
      * 词频分要比原串首选高 `WIDE_MARGIN` 分（约 2^7 = 128 倍）才认。
+     *
+     * ## 两处用着它
+     *
+     * 1. [TIER_WIDE]（换韵母）在 [WIDE_ALWAYS] 打开时（默认不开）；
+     * 2. [TIER_WIDE_INITIAL]（换声母）**总是**用——那一档始终启用，误报全靠这道门槛捂。
+     *
+     * 32 是实测结果：28 时「保持原词」从 98.3% 掉到 96.7%（有一条正确输入被顶掉），
+     * 误报从 10.0% 涨到 11.7%；32 之后两者都回到原水位，而
+     * 「声母按错键」的命中一点没少（0% → 25%）。
      */
-    const val WIDE_MARGIN = 28
+    const val WIDE_MARGIN = 32
 
     /** 声母近音组。 */
     private val INITIAL_GROUPS = listOf(
@@ -156,7 +190,7 @@ object Typos {
 
         val out = LinkedHashMap<String, Correction>()
         for (i in syllables.indices) {
-            for (alt in tieredAlternatives(table, syllables[i], wide)) {
+            for (alt in tieredAlternatives(table, syllables[i], wide, wideInitial = true)) {
                 val variant = syllables.toMutableList()
                 variant[i] = alt.syllable
                 val key = variant.joinToString("")
@@ -194,8 +228,11 @@ object Typos {
      *        宽规则变体只在它「额外开着」时用更严的门槛——
      *        否则老行为（「原串查无此词才开宽规则」）会被误伤。
      */
-    fun marginFor(tier: Int, wideAlways: Boolean = WIDE_ALWAYS): Int =
-        if (tier == TIER_WIDE && wideAlways) WIDE_MARGIN else SCORE_MARGIN
+    fun marginFor(tier: Int, wideAlways: Boolean = WIDE_ALWAYS): Int = when {
+        tier == TIER_WIDE_INITIAL -> WIDE_MARGIN
+        tier == TIER_WIDE && wideAlways -> WIDE_MARGIN
+        else -> SCORE_MARGIN
+    }
 
     /**
      * 某个音节的近音变体（只保留合法音节）。
@@ -213,7 +250,12 @@ object Typos {
      *
      * @param wide 加上「同声母换任意韵母」这一档（宽规则，档位 [TIER_WIDE]）
      */
-    fun tieredAlternatives(table: SyllableTable, syllable: String, wide: Boolean = false): List<Alt> {
+    fun tieredAlternatives(
+        table: SyllableTable,
+        syllable: String,
+        wide: Boolean = false,
+        wideInitial: Boolean = wide,
+    ): List<Alt> {
         val parsed = table.parse(syllable)
         val initial = parsed.initial
         val final = parsed.final
@@ -265,6 +307,29 @@ object Typos {
                 }
             }
         }
+
+        // 宽规则第二条：**同韵母换任意声母**（手滑按错声母键的兜底）。
+        //
+        // 原来只做「换韵母」——因为声母组合数少、可控。代价是评测集里
+        // 「声母按错键」那一类直接 0%（README 里一直写着「已知盲区」）。
+        //
+        // ## 为什么它不受 `wide`（原串查无此词）的限制
+        //
+        // 换韵母那一档用「原串查无此词」当「用户确实打错了」的证据是对的：
+        // 按错韵母键的结果往往是个不存在的音节组合。
+        //
+        // 声母不一样：**任何声母组合几乎都是词**。
+        // 用户把 k 按成 h（「呵护」→「何不」），原串「何不」本身就是个常用词,
+        // 拿它当「打对了」的证据，这一类就永远救不回来（实测 0%）。
+        //
+        // 所以这一档始终启用，误报全靠门槛挡：
+        // 要比原串首选高 [WIDE_MARGIN] 分才能进，排序还要再罚 [BONUS_WIDE_INITIAL]。
+        if (wideInitial && final != null) {
+            for (ini in table.initialOrder) {
+                if (ini == initial) continue
+                add(table.byInitialFinal["$ini|$final"], TIER_WIDE_INITIAL)
+            }
+        }
         return out.values.toList()
     }
 }
@@ -297,6 +362,10 @@ data class Correction(
      * **排序分**：词频分减去档位惩罚。
      *
      * 近音组的纠错比宽规则的更可信，所以同等词频下近音组排前面。
+     * 换声母那一档变体最多、最容易撞上高频假词，惩罚单给（见 [Typos.BONUS_WIDE_INITIAL]）。
      */
-    val rank: Int get() = score - Typos.TIER_BONUS * tier
+    val rank: Int get() = score - when (tier) {
+        Typos.TIER_WIDE_INITIAL -> Typos.BONUS_WIDE_INITIAL
+        else -> Typos.TIER_BONUS * tier
+    }
 }

@@ -562,6 +562,24 @@ object Candidates {
         }
         if (!hoistCorrections) out += correctionItems
 
+        // ①c **单音节：用户挑过的那个字排第一**
+        //
+        // 单音节的「整句」就是词库首字（`guo` → 「过」），它在 ② 里会占住第一条。
+        // 偏好字（「果」）只能排在它后面——用户还是得滑一格，那这条偏好就没解决问题。
+        //
+        // **只处理单音节**：多音节整句里的单字片段不能跟着偏好走（
+        // 否则用户挑过一次生僻字，整句候选会全跑偏，见 [candidateCharListPreferred]）。
+        if (session.pending.size == 1) {
+            val syl = session.pending[0].syllable
+            if (syl != null) {
+                val picked = engine.candidateCharListPreferred(syl).firstOrNull()
+                val base = engine.candidateCharList(syl).firstOrNull()
+                if (picked != null && picked != base && seen.add(picked)) {
+                    out += Candidate(picked, CandidateKind.CHAR, pinyin = syl)
+                }
+            }
+        }
+
         // ② 整句候选（分词后拼起来）
         val sentence = session.sentence
         if (sentence.isNotEmpty() && seen.add(sentence)) {
@@ -617,7 +635,7 @@ object Candidates {
                     if (syl.isEmpty()) continue
                     val sylIndex = g.start + si
                     var taken = 0
-                    for (s in engine.candidateCharList(syl)) {
+                    for (s in engine.candidateCharListPreferred(syl)) {
                         if (charCount >= maxChar || taken >= perSyllable) break
                         if (!seen.add(s)) continue
                         out += Candidate(
@@ -837,6 +855,16 @@ class PinyinEngine(
     var userDict: UserDict? = null
 
     /**
+     * **单字偏好**：音节 → 用户主动选过的字。
+     *
+     * 跟 [userDict] 分开：那个学「两个及以上字的词」，这个学单字。
+     * 挂在引擎上，候选栏的单字段和选字面板会把它挑过的字提到前面
+     * （见 [candidateCharListPreferred]）。
+     */
+    @Volatile
+    var charPreference: CharPreference? = null
+
+    /**
      * 给定第一键，算出所有合法的第二键。
      *
      * @return 第二键 -> 解析结果。键的顺序即音节表顺序，天然按常用度排列。
@@ -926,6 +954,35 @@ class PinyinEngine(
      * 扩展区的字（𫘪 这种）劈成两个乱码。
      */
     fun candidateCharList(syllable: String): List<String> = dictionary.charList(syllable)
+
+    /**
+     * 音节的候选字，**把用户选过的字提到前面**。
+     *
+     * 只用在「候选栏的单字段」和「选字面板」——这两个地方是用户**正在挑字**，
+     * 他上次挑的那个就该先出现。
+     *
+     * ⚠ **「默认首字」一律不能用它**：整句垫底、前缀补齐、分组切分都靠
+     * [candidateCharList] 的第一个字。用户挑过一次生僻字之后，如果默认首字也
+     * 跟着变成生僻字，整句候选会全部跑偏（「今天天气」变成「今天天⋯」）。
+     */
+    fun candidateCharListPreferred(syllable: String): List<String> {
+        val base = dictionary.charList(syllable)
+        val pref = charPreference ?: return base
+        val picked = pref.lookup(syllable)
+        if (picked.isEmpty()) return base
+        // 只上浮**确实在本音节候选里**的字。不在的可能是词库换过了，直接忽略。
+        val hoisted = ArrayList<String>(picked.size)
+        for (p in picked) {
+            if (base.contains(p) && !hoisted.contains(p)) hoisted += p
+        }
+        if (hoisted.isEmpty()) return base
+        val out = ArrayList<String>(base.size)
+        out += hoisted
+        for (b in base) {
+            if (!hoisted.contains(b)) out += b
+        }
+        return out
+    }
 
     /** 拼音串对应的词（最高频的那个）。 */
     fun phraseFor(pinyin: String): String? = dictionary.phraseOf(pinyin)

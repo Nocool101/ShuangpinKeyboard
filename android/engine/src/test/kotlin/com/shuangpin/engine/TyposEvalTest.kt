@@ -44,18 +44,37 @@ class TyposEvalTest {
         }
 
         /**
-         * **基线**：本文件建立时（改动前）的实测值。
+         * **基线**：上一轮改动的实测值。
          *
-         * - top1 58.7% / top3 67.4% / 空格命中 52.6% / 误报 10.0%
+         * - top1 67.0% / top3 76.1% / 空格命中 64.3% / 误报 10.0%
          *
          * 这几个数是门禁：任何改动让纠错变差，测试立刻红。
          * 改动**只能往上走**；要更新基线，必须在 PR 里写清为什么变差是可接受的。
          *
          * 往下取整到 0.1：断言是浮点比较，不留舍入的边。
+         *
+         * ## 2026-11-27 基线更新（换声母档位）
+         *
+         * 「声母按错键」那一类原来是 0%（已知盲区），现在 25%。
+         * 换声母会产生大量高频假词，所以单独给了一档更重的惩罚
+         * （[Typos.BONUS_WIDE_INITIAL]）+ 更严的门槛（`WIDE_MARGIN = 32`）——
+         * 实测其余三类一点没降：
+         *
+         * | | 改前 | 改后 |
+         * |---|---|---|
+         * | near-initial | 76.7 | 76.7 |
+         * | near-final | 70.0 | 70.0 |
+         * | final-slip | 62.0 | 62.0 |
+         * | initial-slip | 0.0 | **25.0** |
+         * | 合计 top1 | 64.8 | **67.0** |
+         * | 合计 top3 | 72.6 | **76.1** |
+         * | 空格命中 | 62.2 | **64.3** |
+         * | 误报 | 10.0 | 10.0 |
+         * | 保持原词 | 98.3 | 98.3 |
          */
-        private const val BASELINE_TOP1 = 58.6
-        private const val BASELINE_TOP3 = 67.3
-        private const val BASELINE_SPACE = 52.5
+        private const val BASELINE_TOP1 = 66.9
+        private const val BASELINE_TOP3 = 76.0
+        private const val BASELINE_SPACE = 64.2
         private const val BASELINE_FP = 10.0
 
         /**
