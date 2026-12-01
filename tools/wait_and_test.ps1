@@ -7,8 +7,8 @@
 #   pwsh -File tools/wait_and_test.ps1
 # ============================================================
 param(
-    [string]$Apk = 'C:\works\ShuRuFa\android\app\build\outputs\apk\debug\app-debug.apk',
-    [string]$Shots = 'D:\tmp\shuangpin-ime-shots',
+    [string]$Apk = (Join-Path (Split-Path -Parent $PSScriptRoot) 'android\app\build\outputs\apk\debug\app-debug.apk'),
+    [string]$Shots = (Join-Path $env:TEMP 'shuangpin-ime-shots'),
     [int]$TimeoutMin = 30
 )
 

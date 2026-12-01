@@ -10,10 +10,10 @@
 # 这个脚本只是包一层，方便统一用 pwsh 调用。
 #
 # 用法：
-#   pwsh -File tools/import_dict.ps1 -RimeDir "D:\tmp\rime-ice-dict\full"
+#   pwsh -File tools/import_dict.ps1 -RimeDir "<临时目录>\rime-ice-dict\full"
 # ============================================================
 param(
-    [string]$RimeDir = 'D:\tmp\rime-ice-dict\full',
+    [string]$RimeDir = (Join-Path $env:TEMP 'rime-ice-dict\full'),
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [int]$MaxCharsPerSyllable = 300,
     [int]$MaxPhrasesPerKey = 30

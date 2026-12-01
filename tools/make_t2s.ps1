@@ -16,11 +16,11 @@
 #     格式「繁体 <TAB> 简体」，方向正好对上
 #
 # 用法：
-#   pwsh -File tools/make_t2s.ps1 [-Out "D:\tmp\rime-ice-dict\t2s.txt"]
+#   pwsh -File tools/make_t2s.ps1 [-Out "<临时目录>\rime-ice-dict\t2s.txt"]
 # ============================================================
 param(
-    [string]$Out = 'D:\tmp\rime-ice-dict\t2s.txt',
-    [string]$Cache = 'D:\tmp\rime-ice-dict'
+    [string]$Out = (Join-Path $env:TEMP 'rime-ice-dict\t2s.txt'),
+    [string]$Cache = (Join-Path $env:TEMP 'rime-ice-dict')
 )
 
 $ErrorActionPreference = 'Stop'

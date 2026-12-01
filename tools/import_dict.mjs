@@ -8,7 +8,7 @@
 // 合并顺序与 rime_ice.dict.yaml 的 import_tables 一致，靠前的词库权重生效。
 //
 // 用法：
-//   node tools/import_dict.mjs --rime "D:\tmp\rime-ice-dict\full"
+//   node tools/import_dict.mjs --rime "<临时目录>/rime-ice-dict/full"
 // ============================================================
 import fs from 'node:fs';
 import path from 'node:path';

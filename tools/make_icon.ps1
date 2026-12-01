@@ -25,7 +25,7 @@
 # ─────────────────────────────────────────────────────────────
 param(
     [string]$ResRoot = (Join-Path $PSScriptRoot '..\android\app\src\main\res'),
-    [string]$PreviewDir = 'D:\tmp\shuangpin-icon'
+    [string]$PreviewDir = (Join-Path $env:TEMP 'shuangpin-icon')
 )
 
 $ErrorActionPreference = 'Stop'
