@@ -1,6 +1,7 @@
 package com.shuangpin.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
@@ -100,6 +101,29 @@ class XiaoheLayoutTest {
     }
 
     @Test
+    fun `w 之后所有合法韵母都能按`() {
+        // w 是声母：wa/wai/wan/wang/wei/wen/weng/wo/wu。
+        // 曾经 yw_finals.txt 把 wan 的韵母写成 uan，于是 w 之后
+        // an 键（j）画灰、uan 键（r）反而可用——用户按 w 想打「万」根本按不下去。
+        val expected = linkedMapOf(
+            "a" to "a", "d" to "ai", "j" to "an", "h" to "ang",
+            "w" to "ei", "f" to "en", "g" to "eng", "o" to "o", "u" to "u",
+        )
+        val resolved = engine.resolveFinals("w")
+        for ((key, fin) in expected) {
+            val hit = resolved[key] ?: error("w 之后 $key 键（$fin）应该可用，实际不可用")
+            assertTrue(
+                "w + $key 应该是韵母 $fin，实际是 ${hit.fin}",
+                hit.finals.contains(fin),
+            )
+        }
+        // 拼音规则下 wan 的韵母是 uan（r 键，小鹤标准 wr）；
+        // 但用户直觉是按 w 再按 an（j 键）——两种切法都要能打出 wan。
+        assertEquals("w + r 打出 wan", "wan", resolved["r"]?.syllable)
+        assertEquals("w + j 也打出 wan", "wan", resolved["j"]?.syllable)
+    }
+
+    @Test
     fun `常用韵母能打出来`() {
         // 抽查几条：键位对不对，直接看打出来的音节
         val cases = listOf(
@@ -107,6 +131,8 @@ class XiaoheLayoutTest {
             listOf("n", "m") to "nian",  // n + ian(m)
             listOf("k", "l") to "kuang", // k + uang(l)
             listOf("j", "k") to "jing",  // j + ing(k)
+            listOf("w", "j") to "wan",   // w + an(j)
+            listOf("w", "h") to "wang",  // w + ang(h)
         )
         for ((keys, syllable) in cases) {
             val session = InputSession(engine)

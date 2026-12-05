@@ -119,6 +119,20 @@ class CharPreferenceEngineTest {
     }
 
     @Test
+    fun `最近选的两个字按时间倒序排最前`() {
+        // 用户要求：第一个是上次选的，第二个是上上次选的
+        val engine = TestData.engine()
+        val pref = MemPref()
+        pref.learn("guo", "果")     // 早
+        pref.learn("guo", "国")     // 最近
+        engine.charPreference = pref
+
+        val items = Candidates.build(engine, type(engine, "guo"))
+        assertEquals("国", items[0].text)
+        assertEquals("果", items[1].text)
+    }
+
+    @Test
     fun `多音节的整句不受单字偏好影响`() {
         // 「ni hao」→「你好」。给 hao 设偏好，整句不能跟着变。
         val engine = TestData.engine()

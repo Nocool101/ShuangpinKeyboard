@@ -94,27 +94,60 @@ class ImeSettings(context: Context) {
         set(v) = prefs.edit().putString(KEY_FINAL_ARRANGE, v).apply()
 
     /**
-     * **键盘高度**的倍数（1.0 = 标准 216 dp）。
+     * **键盘高度**的倍数（1.0 = 标准 216 dp）——**横屏、竖屏各存一份**。
+     *
+     * 横屏时屏幕高度只有竖屏的三分之二左右，沿用竖屏调好的高度会盖掉小半个屏幕。
+     * 所以两份配置分开存、分开生效：转一次屏就换一套尺寸，互不污染。
      *
      * 在键盘上的「设置」面板里调，调完立刻生效。
-     *
-     * 为什么要能调：有人手机小、标准高度按着费劲；
-     * 也有人屏幕大、觉得键太小不够用。
-     * 键位坐标随高度重排，肌肉记忆那一次得重新适应——所以默认还是 1.0。
      */
-    var kbHeightScale: Float
-        get() = prefs.getFloat(KEY_KB_HEIGHT_SCALE, 1f)
-        set(v) = prefs.edit().putFloat(KEY_KB_HEIGHT_SCALE, v.coerceIn(MIN_KB_HEIGHT_SCALE, MAX_KB_HEIGHT_SCALE)).apply()
+    fun kbHeightScale(landscape: Boolean): Float =
+        prefs.getFloat(
+            if (landscape) KEY_KB_HEIGHT_SCALE_LAND else KEY_KB_HEIGHT_SCALE,
+            if (landscape) DEFAULT_KB_HEIGHT_SCALE_LAND else DEFAULT_KB_HEIGHT_SCALE,
+        )
+
+    /** 写当前方向的键盘高度倍数（越界自动夹紧，横屏下限更低）。 */
+    fun setKbHeightScale(scale: Float, landscape: Boolean) = prefs.edit()
+        .putFloat(
+            if (landscape) KEY_KB_HEIGHT_SCALE_LAND else KEY_KB_HEIGHT_SCALE,
+            scale.coerceIn(minKbHeightScale(landscape), MAX_KB_HEIGHT_SCALE),
+        )
+        .apply()
 
     /**
-     * **单手模式下键盘本体占屏宽的比例**（0.80 = 标准）。
+     * **单手模式下键盘本体占屏宽的比例**（0.80 = 标准）——同样横竖屏各存一份。
      *
      * 只在单手模式（全键盘 / 单手右手 / 单手左手）有意义：
      * 全键盘模式下键盘横跨整个屏宽，这个值不参与计算。
      */
-    var kbWidthRatio: Float
-        get() = prefs.getFloat(KEY_KB_WIDTH_RATIO, DEFAULT_KB_WIDTH_RATIO)
-        set(v) = prefs.edit().putFloat(KEY_KB_WIDTH_RATIO, v.coerceIn(MIN_KB_WIDTH_RATIO, MAX_KB_WIDTH_RATIO)).apply()
+    fun kbWidthRatio(landscape: Boolean): Float =
+        prefs.getFloat(
+            if (landscape) KEY_KB_WIDTH_RATIO_LAND else KEY_KB_WIDTH_RATIO,
+            DEFAULT_KB_WIDTH_RATIO,
+        )
+
+    /** 写当前方向的单手键盘宽度比例。 */
+    fun setKbWidthRatio(ratio: Float, landscape: Boolean) = prefs.edit()
+        .putFloat(
+            if (landscape) KEY_KB_WIDTH_RATIO_LAND else KEY_KB_WIDTH_RATIO,
+            ratio.coerceIn(MIN_KB_WIDTH_RATIO, MAX_KB_WIDTH_RATIO),
+        )
+        .apply()
+
+    /**
+     * **悬浮键盘位置**（横屏）：0~1 的相对坐标（0 = 靠左/上，1 = 靠右/下）。
+     *
+     * 存比例而不是像素：换一台屏幕尺寸不同的设备、或者转个屏，
+     * 位置还能落在相对的地方（不会跑到屏幕外面）。
+     */
+    var floatingX: Float
+        get() = prefs.getFloat(KEY_FLOAT_X, 1f)
+        set(v) = prefs.edit().putFloat(KEY_FLOAT_X, v.coerceIn(0f, 1f)).apply()
+
+    var floatingY: Float
+        get() = prefs.getFloat(KEY_FLOAT_Y, 1f)
+        set(v) = prefs.edit().putFloat(KEY_FLOAT_Y, v.coerceIn(0f, 1f)).apply()
 
     /**
      * **按键震动开关**（默认开）。
@@ -297,23 +330,49 @@ class ImeSettings(context: Context) {
 
         const val KEY_FINAL_ARRANGE = "key.finalArrange"
 
-        /** 键盘高度倍数。 */
+        /** 键盘高度倍数（竖屏）。 */
         const val KEY_KB_HEIGHT_SCALE = "key.heightScale"
 
-        /** 单手模式键盘宽度比例。 */
+        /** 键盘高度倍数（横屏，跟竖屏分开存）。 */
+        const val KEY_KB_HEIGHT_SCALE_LAND = "key.heightScale.landscape"
+
+        /** 单手模式键盘宽度比例（竖屏）。 */
         const val KEY_KB_WIDTH_RATIO = "key.widthRatio"
+
+        /** 单手模式键盘宽度比例（横屏，跟竖屏分开存）。 */
+        const val KEY_KB_WIDTH_RATIO_LAND = "key.widthRatio.landscape"
 
         /** 按键震动开关。 */
         const val KEY_HAPTIC_ENABLED = "key.haptic"
 
-        /** 键盘高度倍数的默认值（1.0 = 标准高度）。 */
+        /** 键盘高度倍数的默认值（竖屏，1.0 = 标准高度）。 */
         const val DEFAULT_KB_HEIGHT_SCALE = 1f
 
-        /** 键盘高度倍数的下限（0.7 = 矮一点，拇指不用挪那么远）。 */
+        /**
+         * 键盘高度倍数的默认值（横屏）。
+         *
+         * 横屏能用的高度本来就少（手机横屏只有 360 dp 左右），
+         * 默认压到 0.55（≈119 dp）：三排字母 + 底栏刚好能排下，
+         * 再往上就会盖掉大半个屏幕（用户实测反馈「还是太高」）。
+         */
+        const val DEFAULT_KB_HEIGHT_SCALE_LAND = 0.55f
+
+        /** 键盘高度倍数的下限（竖屏，0.7 = 矮一点，拇指不用挪那么远）。 */
         const val MIN_KB_HEIGHT_SCALE = 0.7f
+
+        /** 键盘高度倍数的下限（横屏，0.55 ≈ 119 dp，紧凑布局的硬下限）。 */
+        const val MIN_KB_HEIGHT_SCALE_LAND = 0.55f
 
         /** 键盘高度倍数的上限（1.4 = 高一点，键大）。 */
         const val MAX_KB_HEIGHT_SCALE = 1.4f
+
+        /** 取当前方向的高度下限。 */
+        fun minKbHeightScale(landscape: Boolean): Float =
+            if (landscape) MIN_KB_HEIGHT_SCALE_LAND else MIN_KB_HEIGHT_SCALE
+
+        /** 取当前方向的默认高度。 */
+        fun defaultKbHeightScale(landscape: Boolean): Float =
+            if (landscape) DEFAULT_KB_HEIGHT_SCALE_LAND else DEFAULT_KB_HEIGHT_SCALE
 
         /** 单手模式宽度比例的默认值（跟键盘里的标准值一致）。 */
         const val DEFAULT_KB_WIDTH_RATIO = 0.80f
@@ -345,6 +404,13 @@ class ImeSettings(context: Context) {
          */
         const val CHAR_PREF_FILE = "char_pref.tsv"
 
+        /**
+         * 形码（笔顺）习惯文件名。
+         *
+         * 用户自己的起笔/收笔习惯（「ying + 乙丿 → 颖」）。
+         */
+        const val STROKE_HABIT_FILE = "stroke_habit.tsv"
+
         const val KEY_ASR_ENABLED = "asr.enabled"
         const val KEY_ASR_ENDPOINT = "asr.endpoint"
         const val KEY_ASR_PROTOCOL = "asr.protocol"
@@ -358,6 +424,9 @@ class ImeSettings(context: Context) {
         const val KEY_CORRECT_AUTO = "correct.autoApply"
 
         const val KEY_CLIPBOARD_ENABLED = "clipboard.enabled"
+
+        const val KEY_FLOAT_X = "float.x"
+        const val KEY_FLOAT_Y = "float.y"
 
         /** 自建服务协议。 */
         const val PROTOCOL_SERVICE = "service"

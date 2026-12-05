@@ -49,6 +49,21 @@ class CandidateTest {
     }
 
     @Test
+    fun `单音节先给单字不给连写词`() {
+        // 词库按连写建索引：「西安」的键也是 "xian"，和单音节 xian 撞了。
+        // 单音节输入时第一候选必须是单字（用户反馈「打 xian 显示西安」）；
+        // 想打「西安」应该打两个音节（xi + an）。
+        typeSyllables("xian")
+        val cands = Candidates.build(engine, session)
+        assertTrue("应该有候选", cands.isNotEmpty())
+        assertEquals("第一候选应该是单字「先」", "先", cands.first().text)
+        assertEquals("第一候选只能是一个字", 1, cands.first().text.length)
+        // 「西安」作为词候选仍然留着（用户还能挑），但不能占第一条
+        val idx = cands.indexOfFirst { it.text == "西安" }
+        assertTrue("「西安」应该还在候选里（排在单字后面）", idx > 0)
+    }
+
+    @Test
     fun `空会话没有候选`() {
         assertTrue(Candidates.build(engine, session).isEmpty())
     }

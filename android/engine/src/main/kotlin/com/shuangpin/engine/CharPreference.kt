@@ -45,9 +45,10 @@ data class CharEntry(
  *
  * **不记**按空格上屏第一候选——那是默认行为，没有选择信号。
  *
- * ## 为什么只有 3 条
+ * ## 为什么只留 5 条
  *
- * 一个音节下记太多等于没排序。3 条足够覆盖「常用 + 私用」两种情况。
+ * 一个音节下记太多等于没排序。5 条能覆盖「常用 + 私用」两种情况，
+ * 而且按「最近选择」排序后，用户连续选过的那几个字都还看得见。
  */
 interface CharPreference {
 
@@ -57,7 +58,9 @@ interface CharPreference {
     /**
      * 查这个音节下用户挑过的字。
      *
-     * @return 按「选得多 → 最近选」排序（最多 [FileCharPreference.MAX_PER_SYLLABLE] 个）
+     * @return 按**最近选择**排序（最多 [FileCharPreference.MAX_PER_SYLLABLE] 个）。
+     *         用户要求「第一个是上次选的，第二个是上上次选的」——这是栈语义，
+     *         次数只作同一时刻的次序。
      */
     fun lookup(syllable: String): List<String>
 
@@ -144,7 +147,7 @@ class FileCharPreference(
     override fun all(): List<CharEntry> = synchronized(lock) {
         entries.values
             .map { CharEntry(it.syllable, it.ch, it.count, it.lastUsed) }
-            .sortedWith(compareBy({ it.syllable }, { -it.count }, { -it.lastUsed }))
+            .sortedWith(compareBy({ it.syllable }, { -it.lastUsed }, { -it.count }))
     }
 
     override val size: Int
@@ -229,9 +232,17 @@ class FileCharPreference(
         const val MAX_ENTRIES = 3000
 
         /** 一个音节下最多给几个偏好字。 */
-        const val MAX_PER_SYLLABLE = 3
+        /**
+         * 一个音节下最多留几条偏好字。
+         *
+         * 3 条是原来「选得多优先」时代的数；现在按「最近选择」栈排，
+         * 用户连续选 4~5 个不同字时也该都看得见（用户要求「以此类推」）。
+         */
+        const val MAX_PER_SYLLABLE = 5
 
         /** 排序：选得多的在前；次数一样时最近选的在前。 */
-        private val ORDER = compareByDescending<Entry> { it.count }.thenByDescending { it.lastUsed }
+        /** 最近选的排前面（跟用户词库同一条规则：栈语义，不是词频）。 */
+        private val ORDER = compareByDescending<Entry> { it.lastUsed }
+            .thenByDescending { it.count }
     }
 }

@@ -96,6 +96,29 @@ class UserDictTest {
     }
 
     @Test
+    fun `最近选的压过次数多的旧词`() {
+        // 用户要求「第一个是上次选的，第二个是上上次选的」：
+        // 次数多的旧词不该压住刚选的那个。
+        var t = 0L
+        val d = dict(clock = { ++t })
+        d.learn("lianqishi", "炼气是")   // 早，1 次
+        d.learn("lianqishi", "炼气是")   // 早，2 次
+        d.learn("lianqishi", "炼气士")   // 最近，1 次
+        val words = d.lookup("lianqishi").map { it.word }
+        assertEquals(listOf("炼气士", "炼气是"), words)
+    }
+
+    @Test
+    fun `连续选三个词按最近倒序`() {
+        var t = 0L
+        val d = dict(clock = { ++t })
+        d.learn("p", "甲乙")
+        d.learn("p", "乙丙")
+        d.learn("p", "丙丁")
+        assertEquals(listOf("丙丁", "乙丙", "甲乙"), d.lookup("p").map { it.word })
+    }
+
+    @Test
     fun `次数一样时最近打的排前面`() {
         var t = 0L
         val d = dict(clock = { ++t })
@@ -186,6 +209,40 @@ class UserDictTest {
         typeLianQiShi(session)
         val items = Candidates.build(engine, session, userDict = d)
         assertTrue(items.none { it.kind == CandidateKind.USER })
+    }
+
+    @Test
+    fun `学过的 nihaoma 排在候选栏第一位`() {
+        // 用户反馈「打完的字/词第二次打不是排第一个」的回归用例：
+        // 词库里 nihaoma 的第一是「你好吗」，用户第一次挑的是「你号码」——
+        // 第二次再打 nihaoma，「你号码」必须回到第一位。
+        val d = dict()
+        d.learn("nihaoma", "你号码")
+        val session = InputSession(engine)
+        // 小鹤：ni = n+i、hao = h+c、ma = m+a
+        for (k in listOf("n", "i", "h", "c", "m", "a")) session.pressKey(k)
+        assertEquals("nihaoma", session.pinyin)
+        val items = Candidates.build(engine, session, userDict = d)
+        assertEquals("你号码", items.first().text)
+        assertEquals(CandidateKind.USER, items.first().kind)
+    }
+
+    @Test
+    fun `点过词库已有的整句也能排第一`() {
+        // 用户反馈「选择你好吗，再打还是你号码」：
+        // 「你好吗」本来就是词库 nihaoma 的最高频词，但用户**点过**它，
+        // 它就必须按「最近选择」排在其它学过的词（你号码）前面。
+        var t = 0L
+        val d = dict(clock = { ++t })
+        d.learn("nihaoma", "你号码")   // 先选的
+        d.learn("nihaoma", "你好吗")   // 后选的（词库 top）
+        val session = InputSession(engine)
+        for (k in listOf("n", "i", "h", "c", "m", "a")) session.pressKey(k)
+        assertEquals("nihaoma", session.pinyin)
+        val items = Candidates.build(engine, session, userDict = d)
+        assertEquals("最近选的「你好吗」应该第一", "你好吗", items.first().text)
+        assertEquals(CandidateKind.USER, items.first().kind)
+        assertEquals("上上次选的「你号码」第二", "你号码", items[1].text)
     }
 
     @Test

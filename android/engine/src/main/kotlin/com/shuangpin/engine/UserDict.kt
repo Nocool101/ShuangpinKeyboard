@@ -231,6 +231,13 @@ class FileUserDict(
         const val MAX_ENTRIES = 20000
 
         /** 排序：次数多的在前，次数一样时最近用的在前。 */
-        private val ORDER = compareByDescending<UserEntry> { it.count }.thenByDescending { it.lastUsed }
+        /**
+         * **最近用的排前面**（次数只作同时间的次序）。
+         *
+         * 用户要求：「相同拼音第二次打，第一个是上次选的，第二个是上上次选的」。
+         * 这是**栈**的语义，不是词频——次数多的旧词不该压住刚选的那个。
+         */
+        private val ORDER = compareByDescending<UserEntry> { it.lastUsed }
+            .thenByDescending { it.count }
     }
 }

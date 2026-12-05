@@ -77,6 +77,19 @@ class CharPreferenceTest {
     }
 
     @Test
+    fun `最近选的压过选得多的旧字`() {
+        // 用户要求「第一个是上次选的」：次数多的旧字不该压住刚选的
+        var clock = 1_000L
+        val p = pref(clock = { clock })
+        p.learn("guo", "国")
+        clock = 2_000L
+        p.learn("guo", "国")
+        clock = 3_000L
+        p.learn("guo", "果")
+        assertEquals(listOf("果", "国"), p.lookup("guo"))
+    }
+
+    @Test
     fun `次数一样时最近选的排前面`() {
         var clock = 1_000L
         val p = pref(clock = { clock })
@@ -87,10 +100,13 @@ class CharPreferenceTest {
     }
 
     @Test
-    fun `一个音节最多给三条`() {
-        val p = pref()
-        for (ch in listOf("果", "国", "过", "活")) p.learn("guo", ch)
+    fun `一个音节最多给五条`() {
+        var clock = 1_000L
+        val p = pref(clock = { ++clock })
+        for (ch in listOf("果", "国", "过", "活", "锅", "郭")) p.learn("guo", ch)
         assertEquals(FileCharPreference.MAX_PER_SYLLABLE, p.lookup("guo").size)
+        // 留下的是最近的五个（最老的「果」被淘汰）
+        assertTrue(p.lookup("guo").none { it == "果" })
     }
 
     @Test

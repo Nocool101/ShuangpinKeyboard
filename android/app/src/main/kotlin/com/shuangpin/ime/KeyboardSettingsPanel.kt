@@ -63,12 +63,16 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
     private var heightScale: Float = ImeSettings.DEFAULT_KB_HEIGHT_SCALE
     private var widthRatio: Float = ImeSettings.DEFAULT_KB_WIDTH_RATIO
 
+    /** 当前是横屏还是竖屏：高度/宽度的范围、默认值、存哪一条都按它分。 */
+    private var landscape: Boolean = false
+
     private val layoutChips = mutableMapOf<String, TextView>()
     private val finalChips = mutableMapOf<String, TextView>()
     private lateinit var heightValue: TextView
     private lateinit var widthValue: TextView
     private lateinit var heightBar: SeekBar
     private lateinit var widthBar: SeekBar
+    private lateinit var dirHint: TextView
 
     init {
         // 半透明遮罩：把底下的键盘压暗，这一屏才浮得起来。
@@ -115,15 +119,25 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         finalArrange: String,
         height: Float,
         width: Float,
+        landscape: Boolean,
     ) {
+        this.landscape = landscape
         layoutValue = layout
         finalValue = finalArrange
-        heightScale = height.coerceIn(ImeSettings.MIN_KB_HEIGHT_SCALE, ImeSettings.MAX_KB_HEIGHT_SCALE)
+        heightScale = height.coerceIn(minHeight(), ImeSettings.MAX_KB_HEIGHT_SCALE)
         widthRatio = width.coerceIn(ImeSettings.MIN_KB_WIDTH_RATIO, ImeSettings.MAX_KB_WIDTH_RATIO)
+        // 横屏、竖屏两套尺寸：滑杆的起点/范围也得跟着换，
+        // 不然横屏调到 70% 在竖屏的滑杆上看起来像“被偷偷改过”。
+        heightBar.max = heightBarMax()
         heightBar.progress = heightPct(heightScale)
         widthBar.progress = widthPct(widthRatio)
         heightValue.text = "${(heightScale * 100).toInt()}%"
         widthValue.text = "${(widthRatio * 100).toInt()}%"
+        dirHint.text = if (landscape) {
+            "当前横屏：高度/宽度跟竖屏分开存"
+        } else {
+            "当前竖屏：高度/宽度跟横屏分开存"
+        }
         refreshChips()
     }
 
@@ -239,6 +253,12 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             setPadding(dp(12f).toInt(), 0, 0, 0)
         }
         right.addView(sectionLabel("键盘大小"))
+        dirHint = TextView(context).apply {
+            textSize = 11f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, 0, 0, dp(2f).toInt())
+        }
+        right.addView(dirHint)
 
         heightValue = TextView(context).apply {
             textSize = 12f
@@ -246,9 +266,9 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             setTextColor(COLOR_MUTED)
         }
         heightBar = makeSeekBar(
-            max = ((ImeSettings.MAX_KB_HEIGHT_SCALE - ImeSettings.MIN_KB_HEIGHT_SCALE) * 100).toInt(),
+            max = heightBarMax(),
         ) { pct ->
-            val scale = ImeSettings.MIN_KB_HEIGHT_SCALE + pct / 100f
+            val scale = minHeight() + pct / 100f
             heightScale = scale
             heightValue.text = "${(scale * 100).toInt()}%"
             listener?.onHeightScale(scale)
@@ -279,8 +299,11 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             makeButton("重置") {
                 layoutValue = ImeSettings.KEY_LAYOUT_RIGHT
                 finalValue = ImeSettings.FINAL_ARRANGE_FIXED
-                heightScale = ImeSettings.DEFAULT_KB_HEIGHT_SCALE
+                // “重置”只重置**当前方向**那一套——
+                // 把横屏调好的高度顺手清掉不是用户想要的。
+                heightScale = ImeSettings.defaultKbHeightScale(landscape)
                 widthRatio = ImeSettings.DEFAULT_KB_WIDTH_RATIO
+                heightBar.max = heightBarMax()
                 heightBar.progress = heightPct(heightScale)
                 widthBar.progress = widthPct(widthRatio)
                 heightValue.text = "${(heightScale * 100).toInt()}%"
@@ -428,8 +451,14 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
 
     // ------------------------------------------------------------------
 
+    /** 当前方向的高度下限（横屏更低：屏幕就那么高）。 */
+    private fun minHeight(): Float = ImeSettings.minKbHeightScale(landscape)
+
+    private fun heightBarMax(): Int =
+        ((ImeSettings.MAX_KB_HEIGHT_SCALE - minHeight()) * 100).toInt()
+
     private fun heightPct(scale: Float): Int =
-        ((scale - ImeSettings.MIN_KB_HEIGHT_SCALE) * 100).toInt()
+        ((scale - minHeight()) * 100).toInt()
 
     private fun widthPct(ratio: Float): Int =
         ((ratio - ImeSettings.MIN_KB_WIDTH_RATIO) * 100).toInt()

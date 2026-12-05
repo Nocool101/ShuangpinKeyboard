@@ -13,6 +13,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.content.res.Configuration
 import com.shuangpin.engine.Display
 import com.shuangpin.engine.FinalLayout
 import com.shuangpin.engine.InputSession
@@ -57,6 +58,14 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
 
         /** 标点 */
         PUNCTUATION,
+
+        /**
+         * **笔画（小鹤形码）**：点候选栏的「辅码」键进来。
+         *
+         * 这一屏只有五个键（一丨丿丶乙）——按首笔、末笔挑字，
+         * 键少、键大，不用认位置。
+         */
+        STROKE,
     }
 
     /**
@@ -165,6 +174,15 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
          * @param steps 位移步数（正 = 往右）：拼音的**字**数
          */
         fun onPinyinCaretMove(steps: Int) {}
+
+        /**
+         * 进入 / 退出「长按滑动挪拼音光标」模式。
+         *
+         * 进入时候选栏要把**拼音角标**收起来：手指正压在键盘上滑，
+         * 候选栏里每个字头上还挂着一串拼音，字本身几乎看不见
+         * （用户反馈「严重遮挡候选区文字」）。松手 / 退出时再恢复。
+         */
+        fun onCaretModeChanged(active: Boolean) {}
 
         /** 切换布局 */
         fun onModeChanged(mode: Mode)
@@ -369,6 +387,12 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     // 让用户知道「现在是挪光标，不是选候选」——不然这一滑啥反应都没有，
     // 用户会以为手势没生效。
     private var caretMode = false      // 长按已触发：这一下滑是挪拼音光标
+        set(value) {
+            if (field == value) return
+            field = value
+            // 候选栏要跟着换画法（隐藏/恢复拼音角标）
+            listener?.onCaretModeChanged(value)
+        }
     private var caretSteps = 0         // 已经挪了几个拼音字
     private var pressActive = false    // 这一下还按着（长按计时器用）
 
@@ -558,9 +582,15 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     private fun layoutKeys() {
         keys.clear()
         if (width <= 0 || height <= 0) return
-        val pad = dp(3f)
+        // **横屏紧凑布局**：手机横屏只有 360 dp 左右高，键盘还要塞下
+        // 三排字母 + 底栏。竖屏那套间距（pad 3 / rowGap 6 / 底栏 44~50）
+        // 拿过来就溢出了，用户会看到键被压扁、字挤在一起（用户实测反馈
+        // 「横屏键盘还是太高，遮挡太多」）。所以横屏单独一套更紧的数。
+        val landscape = resources.configuration.orientation ==
+            Configuration.ORIENTATION_LANDSCAPE
+        val pad = dp(if (landscape) 2f else 3f)
         val gap = dp(4f)
-        val rowGap = dp(6f)
+        val rowGap = dp(if (landscape) 4f else 6f)
         val oneHand = layout != Layout.FULL
 
         // 字母区（和底栏）占的横向范围。
@@ -572,18 +602,27 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
 
         // 单手模式底栏矮一点，把高度让给字母键——
         // 键变窄了，高度得补回来，点击面积才不至于缩水太多。
-        val bottomH = dp(if (oneHand) 44f else 50f)
-        // ⚠ **下限不能太高**：键盘高度是用户可调的（最小 0.7 倍 = 151 dp），
-        // 下限要是 34 dp，三排字母 + 底栏就比键盘本身还高——
-        // 最后那排字母会被底栏盖住，键位还会跟底栏重叠（点到哪儿算哪儿）。
-        // 所以下限压到 24 dp，矮键盘时键面自动缩小（见 drawPinyin 的 tight）。
-        val letterH = ((height - bottomH - rowGap * 3 - pad * 2) / 3f).coerceAtLeast(dp(24f))
+        // 横屏再矮一档：底栏只是功能键（123 / 中英 / 空格 / ⌫ / 动作），
+        // 90% 的操作在字母区。
+        val bottomH = dp(
+            when {
+                landscape -> 36f
+                oneHand -> 44f
+                else -> 50f
+            }
+        )
+        // ⚠ **下限不能太高**：键盘高度是用户可调的，横屏最小 119 dp。
+        // 横屏下限压到 20 dp（竖屏 24 dp），键面会自动缩字号。
+        val minLetterH = dp(if (landscape) 20f else 24f)
+        val letterH = ((height - bottomH - rowGap * 3 - pad * 2) / 3f)
+            .coerceAtLeast(minLetterH)
 
         when (mode) {
             Mode.CHINESE -> layoutChinese(pad, gap, rowGap, letterH)
             Mode.ENGLISH -> layoutEnglish(pad, gap, rowGap, letterH)
             Mode.NUMBER -> layoutNumber(pad, gap, rowGap, letterH, bottomH)
             Mode.PUNCTUATION -> layoutPunctuation(pad, gap, rowGap, letterH)
+            Mode.STROKE -> layoutStroke(pad, gap, rowGap, bottomH)
         }
 
         // 单手模式：留白区那一列放常用标点（贴着屏幕远端），
@@ -752,6 +791,13 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                 BottomKey("action", actionLabel, Kind.ACTION),
             )
 
+            Mode.STROKE -> listOf(
+                // 「返回」= 回到字母键盘（拼音还在，可以接着改）
+                BottomKey("mode_chinese", "返回", Kind.MODE),
+                BottomKey("space", "空格", Kind.SPACE),
+                BottomKey("back", "⌫", Kind.BACKSPACE),
+            )
+
             Mode.PUNCTUATION -> listOf(
                 // 标点面板是**数字面板唯一的出口**（数字面板按参考图没有底栏），
                 // 所以这里直接给「中文」，别绕到英文面板再切回来。
@@ -776,19 +822,27 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         // 手指从退格滑过去还是落空，不会误触。
         val sep = dp(if (oneHand) 10f else 16f)
 
+        // 退格键**左边**（空格那一侧）再多留一段缓冲。
+        //
+        // 退格加大了，但「变大」不能靠挤间距——手指从空格滑过去就误删，
+        // 从退格滑到右边就误发消息。所以退格是**向左长**（长进空格让出来的那块），
+        // 右边与动作键的 sep 一点不动，左边再多留 4 dp 作为刹车距离。
+        val backGap = dp(4f)
+
         // 宽度分配：空格要宽，但动作键不能太窄（它是常用键）
         //
         // ⚠ **单手模式下功能键必须跟着缩**：整块键盘只有 60% 宽了，
         // 键还按原来的宽度排，最后一个键会顶出屏幕右边（右手模式）。
         // 「中/英」是三个字，缩太窄字装不下，给它单独一档宽度（比例 1.5）。
         val others = items.size - 1
-        val avail = blockWidth - pad * 2 - gap * (items.size - 1) - sep
+        val avail = blockWidth - pad * 2 - gap * (items.size - 1) - sep - backGap
         val cjkCount = items.count { it.id == "mode_english" }
         val cjkRatio = if (oneHand) 1.5f else 1.0f
         // 这一排是「密排」的一档：键窄一点，空格宽一点。
         // 判据用「是不是文字面板的底栏」，**不用键数**——
         // 拿掉「符」之后键数变了，按键数判会把键放大一档，版面就跟着变了。
         val compact = mode == Mode.CHINESE || mode == Mode.ENGLISH
+        // 笔画键盘的底栏只有三个键，给大一点
         var otherW = dp(
             when {
                 oneHand -> 26f
@@ -803,19 +857,32 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         // 现在单手 46 dp / 全键盘 84 dp——**右边贴着屏幕边不动，往左长**，
         // 长出来的那一块是从空格键那儿借的（空格相应窄一点）。
         var actionW = dp(if (oneHand) 46f else 84f)
+        // 有些面板没有动作键（形码屏只有 返回/空格/⌫）——
+        // 不给 action 留宽，否则空格会短一截、右边空出一块
+        if (items.none { it.kind == Kind.ACTION }) actionW = 0f
+        // **退格键加宽**：
+        //
+        // 单手模式原来的 26 dp（和普通功能键一样宽）太小了——
+        // 退格是**最高频的底栏键**（打错就要按），却和「123」一样宽，
+        // 拇指得瞄着按（用户反馈「扩大一下删除键大小」）。
+        // 现在单手 40 dp / 全键盘 56 dp，只在宽度上加，高度就是底栏高度。
+        var backW = dp(if (oneHand) 40f else 56f)
         // 动作键和退格键固定宽，其余（含空格）分剩下的
-        val fixedOthers = others - 1   // 除动作键外的功能键个数
+        val fixedOthers = others - 1   // 除动作键以外的功能键个数
         val minSpace = dp(if (oneHand) 40f else 70f)
         // 三字键（「中/英」）比普通功能键多占的那一份
         val extraW = otherW * (cjkRatio - 1f) * cjkCount
-        var spaceW = avail - otherW * fixedOthers - extraW - actionW
+        // 除退格、空格、动作键外的其它功能键（123 / 中/英）
+        val plainOthers = fixedOthers - 1
+        var spaceW = avail - otherW * plainOthers - extraW - backW - actionW
         // 屏宽很窄的时候，光固定键自己就排不下 —— 整体缩一档，别顶出屏幕
         if (spaceW < minSpace) {
-            val fixed = otherW * fixedOthers + extraW + actionW
+            val fixed = otherW * plainOthers + extraW + backW + actionW
             val k = ((avail - minSpace) / fixed).coerceIn(0.4f, 1f)
             otherW *= k
+            backW *= k
             actionW *= k
-            spaceW = avail - otherW * fixedOthers - otherW * (cjkRatio - 1f) * cjkCount - actionW
+            spaceW = avail - otherW * plainOthers - otherW * (cjkRatio - 1f) * cjkCount - backW - actionW
         }
         spaceW = spaceW.coerceAtLeast(minSpace)
         val cjkW = otherW * cjkRatio
@@ -825,6 +892,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             val w = when {
                 item.kind == Kind.SPACE -> spaceW
                 item.kind == Kind.ACTION -> actionW
+                item.kind == Kind.BACKSPACE -> backW
                 item.id == "mode_english" -> cjkW
                 else -> otherW
             }
@@ -837,6 +905,8 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                 kind = item.kind,
             )
             x += w + gap
+            // 空格与退格之间多留一段：从空格滑向退格时先碰到空白
+            if (item.kind == Kind.SPACE) x += backGap
             // 退格键后面多留一段空隙，把动作键推开（见上面 sep 的说明）
             if (item.kind == Kind.BACKSPACE) x += sep
         }
@@ -933,7 +1003,8 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val areaH = areaBottom - areaTop
 
         val leftW = dp(48f)
-        val rightW = dp(52f)
+        // 右列的退格键也加大一档（全键盘 / 单手都用这一个面板）
+        val rightW = dp(60f)
         val centerLeft = blockLeft + pad + leftW + gap
         val centerRight = blockLeft + blockWidth - pad - rightW - gap
         val colW = (centerRight - centerLeft - gap * 2) / 3f
@@ -988,6 +1059,30 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             RectF(rx, areaTop + 2 * (rh + gap), rx + rightW, areaBottom),
             Kind.ACTION,
         )
+    }
+
+    /**
+     * **笔画键盘（小鹤形码）**。
+     *
+     * 五个键一行：一 丨 丿 丶 乙。键做得很大——用户是**看着字形想笔画**，
+     * 不在键盘上找字母，所以「好按、够大」比「排得密」重要。
+     * 底栏只有 返回 / 空格 / ⌫。
+     */
+    private fun layoutStroke(pad: Float, gap: Float, rowGap: Float, bottomH: Float) {
+        val strokes = listOf("一", "丨", "丿", "丶", "乙")
+        val anyOneHand = layout != Layout.FULL
+        val areaTop = pad
+        val areaBottom = height - bottomH - pad - rowGap
+        val areaH = (areaBottom - areaTop).coerceAtLeast(dp(40f))
+        // 键太高也没用（手指够不到顶），最高 110 dp。
+        val keyH = minOf(areaH, dp(110f))
+        val y0 = areaTop + (areaH - keyH) / 2f
+        val keyW = (blockWidth - pad * 2 - gap * (strokes.size - 1)) / strokes.size
+        strokes.forEachIndexed { i, s ->
+            val x = blockLeft + pad + i * (keyW + gap)
+            keys += Key(s, s, null, null, RectF(x, y0, x + keyW, y0 + keyH), Kind.RAW)
+        }
+        layoutBottomBar(pad, gap, bottomH, anyOneHand)
     }
 
     private fun layoutPunctuation(pad: Float, gap: Float, rowGap: Float, rowH: Float) {

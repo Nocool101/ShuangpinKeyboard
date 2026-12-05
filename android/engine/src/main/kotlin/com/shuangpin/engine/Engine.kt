@@ -282,6 +282,18 @@ enum class CandidateKind {
      */
     CORRECTION_TEXT,
 
+    /**
+     * **智能标点**：根据已上屏的上下文挑出来的那个标点（「你是谁」→「？」）。
+     *
+     * 不是词，也不是候选句子——它就是**一下能上屏的标点**。
+     * 单独一类是为了：
+     * - 空格键能认出它（没滑选时按空格上屏它，而不是把空格真的打成空格）；
+     * - 样式上跟候选词区分开。
+     *
+     * 规则在 [Punctuation]。
+     */
+    PUNCT,
+
     /** 单字候选 */
     CHAR,
 
@@ -492,19 +504,19 @@ object Candidates {
         // 词库是 @Volatile 的，中间换库就地对不上了——一次查拿齐。
         val dictionary = engine.dictionary
 
-        // ⓪ 用户自学习词：用户打过的词排最前。
+        // ⓪ 用户自学习词：用户**明确点过**的词排最前（按最近选择顺序）。
         // 词库里没有的词（「炼气士」）也能进候选栏——这正是自学习词库的意义。
+        //
+        // 以前这里会把「跟词库 top 一模一样的条目」丢掉，理由是「学整句时顺手记的、重复」。
+        // 但用户明确从候选栏里点过它，那就该按他的选择顺序排第一：
+        // 打 nihaoma 点过「你好吗」，下次它必须第一——哪怕词库里本来就有它
+        //（用户反馈「选择你好吗，再打还是你号码」）。
+        //
+        // 默认上屏（空格打第一候选）**不再学习**（见 App 层的 commitTopCandidate），
+        // 所以不会把每个常用词都变成 USER 候选。
         if (userDict != null) {
-            // **跟词库里一模一样的条目不算数**。
-            //
-            // 那条是「学整句」时顺手记下来的（跟词库重复，白占位置），
-            // 而且按「打得多的在前」排序时，它会压过用户**自己挑**的那个用法——
-            // 用户从候选栏里挑了「北风卷地百草折」，下次打同样的拼音，
-            // 第一个候选却是词库里的「北风卷地白草折」（用户反馈）。
-            val dictText = dictionary.phrases.top(session.pinyin)?.text
             for (entry in userDict.lookup(session.pinyin)) {
                 if (entry.word.isEmpty()) continue
-                if (entry.word == dictText) continue
                 if (seen.add(entry.word)) out += Candidate(entry.word, CandidateKind.USER)
             }
         }
@@ -523,8 +535,19 @@ object Candidates {
         //
         //    一次查拿齐文本和分数（词库是 @Volatile 的，中间换库就地对不上了）。
         val exactCand = dictionary.phrases.top(session.pinyin)
-        val exactText = exactCand?.text
-        val exactScore = exactCand?.score ?: 0
+        // **单音节只认单字**。
+        //
+        // 词库按「连写」建索引：「西安」（xi'an）的键是 "xian"，
+        // 和单音节 xian（先/现/县）撞在一起。用户打一个音节 xian 时，
+        // 精确命中会把「西安」顶到第一位——看起来像输入法把单字打成了词
+        // （用户反馈「打 xian 候选区显示西安，应该显示单字」）。
+        //
+        // 单音节输入 → 要单字；想打「西安」应该打**两个音节**（xi + an）。
+        // 多音节时词库的整串命中照旧（那才是整句候选价值的来源）。
+        val exactText = exactCand?.text?.takeIf {
+            session.pending.size > 1 || it.length == 1
+        }
+        val exactScore = if (exactText != null) exactCand?.score ?: 0 else 0
 
         // ① 自动纠错：拼音打错了？把更像的词提上来。
         // 用户按空格就上屏它，这就是「自动」。
@@ -572,10 +595,13 @@ object Candidates {
         if (session.pending.size == 1) {
             val syl = session.pending[0].syllable
             if (syl != null) {
-                val picked = engine.candidateCharListPreferred(syl).firstOrNull()
-                val base = engine.candidateCharList(syl).firstOrNull()
-                if (picked != null && picked != base && seen.add(picked)) {
-                    out += Candidate(picked, CandidateKind.CHAR, pinyin = syl)
+                // **用户选过的单字按「最近选择」顺序全部排在最前**
+                //（用户要求：第一个是上次选的，第二个是上上次选的……）。
+                // exact 标记让它们不参与端侧重排（模型会把刚选过的字排下去）。
+                for (p in engine.charPreference?.lookup(syl).orEmpty()) {
+                    if (p in engine.candidateCharList(syl) && seen.add(p)) {
+                        out += Candidate(p, CandidateKind.CHAR, pinyin = syl, exact = true)
+                    }
                 }
             }
         }
@@ -906,6 +932,29 @@ class PinyinEngine(
                 initialPinyin = initialPinyinOf(initial),
                 initialKey = firstKey,
             )
+        }
+
+        // **w 的第二种切法**。
+        //
+        // 拼音规则里 `w` 是 `u` 的改写（wan 的韵母是 **uan**，标准小鹤编码 `wr`），
+        // 所以 `yw_finals.txt` 把 wan 解析成了 uan。
+        // 但用户看到「声母 w」之后会去找韵母表里的 **an**（`j` 键）——
+        // 真机反馈「按完声母 w，韵母 an 是灰色的按不下去」。
+        //
+        // 两个都放出来：按 `r` 的是标准小鹤，按 `j` 的跟用户直觉一致，
+        // 都指向同一个音节 wan（`session.pinyin` 是全拼，学习/联想不会分叉）。
+        if (initial == "w") {
+            val wan = table.byInitialFinal["w|uan"]
+            val aliasKey = scheme.finals["an"]
+            if (wan != null && aliasKey != null && !out.containsKey(aliasKey)) {
+                out[aliasKey] = FinalHit(
+                    fin = "an",
+                    finals = listOf("an"),
+                    syllable = wan,
+                    initialPinyin = initial,
+                    initialKey = firstKey,
+                )
+            }
         }
         return out
     }
@@ -1486,8 +1535,23 @@ class InputSession(private val engine: PinyinEngine) {
     val alternativeSentences: List<String>
         get() = engine.segmentSentences(pending.map { it.syllable ?: "" })
 
-    /** 整句候选（分词后拼起来）。 */
-    val sentence: String get() = segmentWords.joinToString("")
+    /**
+     * 整句候选（分词后拼起来）。
+     *
+     * **单音节例外**：词库按连写建索引，「西安」（xi'an）的键也是 `xian`，
+     * 和单音节 xian 撞在一起。一个音节只对应一个字——单音节输入时
+     * 「整句」必须退回该音节的默认首字（先/现/县），
+     * 想要「西安」请打两个音节（xi + an）。
+     */
+    val sentence: String
+        get() {
+            val text = segmentWords.joinToString("")
+            if (pending.size == 1 && text.length > 1) {
+                return engine.candidateCharList(pending[0].syllable ?: "")
+                    .firstOrNull() ?: text
+            }
+            return text
+        }
 
     /** 候选字（最后一个音节的）。 */
     val candidates: String
@@ -1727,7 +1791,12 @@ class InputSession(private val engine: PinyinEngine) {
         if (stage != InputStage.SYLLABLE || pending.isEmpty()) return null
         // 整串在词库里有命中就优先用它（那是人工标注的词）；
         // 否则用分词拼出来的句子（"woxiangchifan" -> "我想吃饭"）。
-        val exact = engine.phraseFor(pinyin)
+        //
+        // **单音节只认单字**：词库的 "xian" 命中「西安」是连写造成的，
+        // 一个音节上屏只能是一个字（用户反馈）。
+        val exact = engine.phraseFor(pinyin)?.takeIf {
+            pending.size > 1 || it.length == 1
+        }
         val segmented = sentence
         val text = when {
             exact != null && exact.length >= segmented.length -> exact

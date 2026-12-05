@@ -76,3 +76,6 @@ __pycache__/
 *.tmp
 Thumbs.db
 desktop.ini
+
+# 辅码/笔画生成用的原始数据（体积大，按 tools/gen_*.py 里的说明自行下载）
+tools/data/

@@ -317,18 +317,18 @@ class SettingsActivity : Activity() {
                 "你打过的词会记在这台设备上——词库里根本没有的也行（比如「炼气士」），\n" +
                     "下次打同样的拼音，它就排在候选栏第一位。\n" +
                     "你主动挑过的单字也会记下来（名字里的怪字、游戏里的单字技能）：\n" +
-                    "下次同一个音节，那个字先出现在候选栏里。"
+                    "下次同一个音节，那个字先出现在候选栏里。\n" +
+                    "形码（笔画）里你按出来的「拼音 + 两笔 → 字」也会记住，\n" +
+                    "下次同样的两笔直接排在第一位。"
             )
         )
         val count = userDictEntryCount()
         val charCount = charPrefEntryCount()
+        val habitCount = strokeHabitEntryCount()
         root.addView(
             TextView(this).apply {
-                text = when {
-                    count > 0 && charCount > 0 -> "当前已学 $count 个词、$charCount 条单字偏好"
-                    count > 0 -> "当前已学 $count 个词"
-                    charCount > 0 -> "当前有 $charCount 条单字偏好"
-                    else -> "还没有学到词"
+                text = buildString {
+                    append("当前已学 $count 个词、$charCount 条单字偏好、$habitCount 条笔顺习惯")
                 }
                 textSize = 14f
                 setTextColor(Color.parseColor("#5B6472"))
@@ -338,11 +338,12 @@ class SettingsActivity : Activity() {
         root.addView(
             Button(this).apply {
                 text = "清空已学词条"
-                isEnabled = count > 0 || charCount > 0
+                isEnabled = count > 0 || charCount > 0 || habitCount > 0
                 setOnClickListener {
                     try {
                         userDictFile().delete()
                         charPrefFile().delete()
+                        strokeHabitFile().delete()
                     } catch (ignored: Throwable) {
                         // 删不掉就算了，下一次启动时它会被空库覆盖
                     }
@@ -359,6 +360,16 @@ class SettingsActivity : Activity() {
 
     /** 单字偏好文件。跟输入法服务用的是同一个路径。 */
     private fun charPrefFile(): File = File(filesDir, ImeSettings.CHAR_PREF_FILE)
+
+    /** 笔顺习惯文件。跟输入法服务用的是同一个路径。 */
+    private fun strokeHabitFile(): File = File(filesDir, ImeSettings.STROKE_HABIT_FILE)
+
+    /** 笔顺习惯条数。 */
+    private fun strokeHabitEntryCount(): Int = try {
+        StrokeHabit(strokeHabitFile()).size
+    } catch (ignored: Throwable) {
+        0
+    }
 
     /** 已学的词条数。文件很小，读一下不费劲。 */
     private fun userDictEntryCount(): Int = try {
