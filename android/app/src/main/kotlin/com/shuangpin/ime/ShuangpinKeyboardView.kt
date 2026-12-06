@@ -176,6 +176,20 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         fun onPinyinCaretMove(steps: Int) {}
 
         /**
+         * **长按之后**在**笔画键盘**（辅码界面）上横向滑动 → 高亮候选字。
+         *
+         * 辅码界面的键盘只有「一丨丿丶乙」五个笔画键，用户在键上长按之后
+         * 左右滑，滑的不是拼音光标，而是候选栏里那一排候选字：
+         * 手指往右 = 往后走，往左 = 往前翻，被选中的字蓝底高亮，
+         * 按空格就选它（效果跟直接点候选字一样）。
+         *
+         * 普通横滑（没长按）仍然是「在句子里的字之间挪」，那条不动。
+         *
+         * @param steps 位移步数（正 = 往右）：候选**个数**
+         */
+        fun onStrokeCharSwipe(steps: Int) {}
+
+        /**
          * 进入 / 退出「长按滑动挪拼音光标」模式。
          *
          * 进入时候选栏要把**拼音角标**收起来：手指正压在键盘上滑，
@@ -1532,16 +1546,33 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                 }
                 if (swiping) {
                     if (caretMode && !cursorMode()) {
-                        // 长按之后的滑动：挪**拼音里的光标**。
-                        // 手指不用离开键盘就能把光标挪到打错的音节上。
-                        val chars = caretCharSteps(dx)
-                        if (chars != caretSteps) {
-                            Log.d(
-                                "ShuangpinIME",
-                                "swipe: 挪拼音光标 dx=$dx 步数=${chars - caretSteps} (累计 $chars 字)",
-                            )
-                            listener?.onPinyinCaretMove(chars - caretSteps)
-                            caretSteps = chars
+                        // 长按之后的滑动。
+                        //
+                        // - 字母屏：挪**拼音里的光标**（手指不用离开键盘
+                        //   就能把光标挪到打错的音节上）。
+                        // - 笔画屏（辅码）：高亮候选栏里的**候选字**，
+                        //   滑动的步长跟选候选一致（44 dp 一个），不是拼音光标
+                        //   那种 12 dp 的小步——不信手的话一下就会滑过头。
+                        if (mode == Mode.STROKE) {
+                            val steps = candidateSteps(dx)
+                            if (steps != reportedSteps) {
+                                Log.d(
+                                    "ShuangpinIME",
+                                    "swipe: 辅码高亮 dx=$dx 步数=${steps - reportedSteps} (累计 $steps 个)",
+                                )
+                                listener?.onStrokeCharSwipe(steps - reportedSteps)
+                                reportedSteps = steps
+                            }
+                        } else {
+                            val chars = caretCharSteps(dx)
+                            if (chars != caretSteps) {
+                                Log.d(
+                                    "ShuangpinIME",
+                                    "swipe: 挪拼音光标 dx=$dx 步数=${chars - caretSteps} (累计 $chars 字)",
+                                )
+                                listener?.onPinyinCaretMove(chars - caretSteps)
+                                caretSteps = chars
+                            }
                         }
                     } else if (cursorMode()) {
                         // 挪光标：横向按**字**挪，挪多少 = 手指走了多远 ÷ 一个字的宽度

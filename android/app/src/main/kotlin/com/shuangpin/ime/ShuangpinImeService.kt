@@ -273,6 +273,20 @@ class ShuangpinImeService : InputMethodService() {
     private var strokeOrig: String? = null
 
     /**
+     * 辅码界面「长按滑动」高亮的候选字下标（-1 = 没有高亮）。
+     *
+     * 这个下标指向 [strokeCharItems]（候选栏里那一排按笔画过滤后的字）；
+     * 高亮之后按空格就选它，效果跟手指点候选字一样。
+     */
+    private var strokeCharIndex = -1
+
+    /** 辅码界面当前这一排候选字（跟 [strokeCharViews] 一一对应）。 */
+    private var strokeCharItems: List<String> = emptyList()
+
+    /** 辅码界面候选字的 view（画高亮、滚到选中那个用）。 */
+    private val strokeCharViews = mutableListOf<TextView>()
+
+    /**
      * 上一次渲染时的拼音串。
      *
      * 用来判断「是不是换了一轮输入」——换了就要把候选栏翻回第一页。
@@ -1088,25 +1102,26 @@ class ShuangpinImeService : InputMethodService() {
                     if (steps != 0) moveCandidateSelection(steps)
                     return
                 }
-                // **没在打拼音**：只有候选栏里是**联想词**时才用横滑选它
-                // （用户要求「智能联想也可以划动选择候选词」）。
+                // **没在打拼音**：横滑是「挪宿主文本的光标」。
                 //
-                // 单独的智能标点 / 剪贴板不抢这个手势——它们点一下或按空格
-                // 就直接上屏，滑选没有意义；抢过去反而让用户**挪不动光标**
-                // （用户反馈「标点符号导致滑动键盘输入区无法移动光标」）。
-                if (steps != 0 && candidateItems.any { it.kind == CandidateKind.NEXT_WORD }) {
-                    moveCandidateSelection(steps)
-                    return
-                }
+                // 以前这里有一条「候选栏里是智能联想词时用横滑选它」的分支，
+                // 用户现在明确不要它了——联想词点一下就行，横滑应该始终
+                // 是「挪光标」，不能因为候选栏挂了一条联想就抢走这个手势。
                 moveHostCursor(steps)
             }
 
             override fun onPinyinCaretMove(steps: Int) {
-                // 形码模式：这一滑是「整字选取」／输入笔画，不是挪光标
+                // 形码模式：长按之后这一滑是「高亮候选字」，不是挪拼音光标
                 if (strokeMode) return
                 // 长按之后的滑动 → 挪**拼音里的光标**
                 // （手指不用离开键盘就能改拼音）。
                 movePinyinCaret(steps)
+            }
+
+            override fun onStrokeCharSwipe(steps: Int) {
+                // 辅码界面：长按笔画键盘之后左右滑 → 高亮候选栏里的候选字。
+                // 普通横滑（没长按）仍然是「在句子里的字之间挪」，见 onLetterSwipe。
+                if (steps != 0) moveStrokeCharSelection(steps)
             }
 
             override fun onCaretModeChanged(active: Boolean) {
@@ -3246,6 +3261,7 @@ class ShuangpinImeService : InputMethodService() {
         strokeMode = true
         strokeInput = ""
         strokeSyllable = 0
+        resetStrokeCharSelection()
         // 预览的基准文本 = 当前第一候选（就是空格会上屏的那条）
         strokeBase = topCandidateText ?: session.sentence
         strokeOrig = strokeBase
@@ -3274,6 +3290,9 @@ class ShuangpinImeService : InputMethodService() {
         strokeBase = null
         strokeOrig = null
         strokeSyllable = 0
+        strokeCharIndex = -1
+        strokeCharItems = emptyList()
+        strokeCharViews.clear()
         // **键盘也要切回字母屏**：形码屏只是一个临时面板，
         // 上屏之后用户要接着打下一句，停在笔画屏等于把键盘锁住了
         // （用户反馈「上屏之后还是辅码键盘」）。
@@ -3292,6 +3311,8 @@ class ShuangpinImeService : InputMethodService() {
         if (!StrokeData.isStroke(stroke)) return
         if (strokeInput.length >= strokeMaxPicks) return
         strokeInput += stroke
+        // 候选变了，高亮的是上一批字，不能留着
+        resetStrokeCharSelection()
         lastCandidateSig = null
         renderCandidates()
     }
@@ -3301,6 +3322,8 @@ class ShuangpinImeService : InputMethodService() {
         val last = session.pending.size - 1
         if (last <= 0) return
         strokeSyllable = (strokeSyllable + steps).coerceIn(0, last)
+        // 换了音节，候选字整排都变了，高亮作废
+        resetStrokeCharSelection()
         // **换字就清笔画**：上一字输入的首末笔只能过滤上一字，
         // 留着会把新选中的字节成「首末笔同那两笔」的字（用户反馈污染）。
         strokeInput = ""
@@ -3353,17 +3376,26 @@ class ShuangpinImeService : InputMethodService() {
         topCandidateText = base
 
         scroll.visibility = View.VISIBLE
-        scroll.scrollTo(0, 0)
         bar.removeAllViews()
         candidateItems = emptyList()
         chipHolders.clear()
         selectedIndex = -1
+        // 重建候选字视图：高亮下标只要还落在这一批字里就保留
+        // （长按结束/刷新也会走到这里，用户滑好的高亮不该被冲掉）。
+        strokeCharViews.clear()
+        val shown = filtered.take(STROKE_CHAR_LIMIT)
+        strokeCharItems = shown
+        if (strokeCharIndex >= shown.size) strokeCharIndex = -1
+        // 没高亮才回第一页；高亮时下面会按选中项滚回去（不然滑到哪里都归零）
+        if (strokeCharIndex < 0) scroll.scrollTo(0, 0)
 
         // ① 整句预览 + 高亮
         addStrokePreview(splitChars(base), strokeSyllable)
         // ② 过滤后的候选字
-        val shown = filtered.take(STROKE_CHAR_LIMIT)
         for (ch in shown) addStrokeChar(ch)
+        // 重新画选中态（候选字被重建了）
+        applyStrokeCharSelection()
+        if (strokeCharIndex >= 0) scrollStrokeCharToSelected()
         // 告诉用户下一步做什么（这一屏没有字母键，没提示会像卡住了）
         when {
             shown.isEmpty() && strokeInput.length >= 2 ->
@@ -3466,6 +3498,69 @@ class ShuangpinImeService : InputMethodService() {
             setOnClickListener { pickStrokeChar(ch) }
         }
         candidateBar?.addView(tv)
+        // 存下来：长按滑动时高亮、按空格选取都要用到它
+        strokeCharViews += tv
+    }
+
+    /**
+     * **长按笔画键盘左右滑 → 高亮候选字**。
+     *
+     * 跟字母区的「滑动选候选」同一套手感：手指往右 = 往后面的候选走，
+     * 往左 = 往前翻；第一次滑从第一个候选开始。
+     */
+    private fun moveStrokeCharSelection(steps: Int) {
+        if (steps == 0) return
+        val last = strokeCharItems.size - 1
+        if (last < 0) return
+        // 还没选中（-1）时第一步落在第一个：-1 + 1 = 0，跟候选滑动一致
+        val idx = (strokeCharIndex + steps).coerceIn(0, last)
+        if (idx == strokeCharIndex) return
+        strokeCharIndex = idx
+        applyStrokeCharSelection()
+        scrollStrokeCharToSelected()
+    }
+
+    /** 清掉辅码界面的候选字高亮（候选变了 / 选了字 / 退出时都要清）。 */
+    private fun resetStrokeCharSelection() {
+        strokeCharIndex = -1
+        strokeCharItems = emptyList()
+        strokeCharViews.clear()
+    }
+
+    /** 把高亮画到候选字上（品牌蓝实底 + 白字，跟候选滑动选中的样式一致）。 */
+    private fun applyStrokeCharSelection() {
+        strokeCharViews.forEachIndexed { i, tv ->
+            val on = i == strokeCharIndex
+            if (on) {
+                tv.setBackgroundResource(R.drawable.bg_candidate_selected)
+                tv.setTextColor(COLOR_SELECTED_TEXT)
+            } else {
+                tv.setBackgroundColor(0xFFF3F5F9.toInt())
+                tv.setTextColor(0xFF171B23.toInt())
+            }
+        }
+    }
+
+    /** 让候选栏滚到高亮的那个候选字——看不见的高亮等于没选。 */
+    private fun scrollStrokeCharToSelected() {
+        val scroll = candidateScroll ?: return
+        val view = strokeCharViews.getOrNull(strokeCharIndex) ?: return
+        val pageW = scroll.width
+        if (pageW <= 0) return
+        // 刚 addView 的视图还没经过 measure/layout，left/width 都是 0。
+        // 这时滚会把它滚回开头，等它量好了再来一次。
+        if (view.width <= 0) {
+            view.post { scrollStrokeCharToSelected() }
+            return
+        }
+        val left = view.left
+        val right = left + view.width
+        val target = when {
+            left < scroll.scrollX -> left
+            right > scroll.scrollX + pageW -> right - pageW
+            else -> scroll.scrollX
+        }
+        if (target != scroll.scrollX) scroll.scrollTo(target, 0)
     }
 
     private fun addStrokeHint(text: String) {
@@ -3490,6 +3585,8 @@ class ShuangpinImeService : InputMethodService() {
      */
     private fun pickStrokeChar(ch: String) {
         val base = strokeOrig ?: strokeBase ?: return
+        // 选过一次，高亮作废（中间音节会重新渲染下一批候选）
+        resetStrokeCharSelection()
         val items = chars(base)
         if (strokeSyllable !in items.indices) return
         val syllable = session.pending.getOrNull(strokeSyllable)?.syllable
@@ -3497,23 +3594,49 @@ class ShuangpinImeService : InputMethodService() {
         // **学一次**：这个拼音 + 这两笔 → 这个字。
         // 下次同样的操作，它会直接排第一（用户习惯优先于标准笔顺）。
         learnStrokeHabit(ch)
+        // **单字偏好也要学**：辅码选出来的字，下次只打这个音节拼音时
+        // 直接排候选第一，不用再进辅码界面（需求 4）。
+        // 以前只在「单音节」时学；多音节里改出来的字同样是他主动选的。
+        if (syllable != null) learnCharPreference(syllable, ch)
 
         if (session.pending.size == 1) {
-            // 单字走「单字偏好」：下次同一个音节，这个字直接出现在候选栏第一
-            if (syllable != null) learnCharPreference(syllable, ch)
-            // 直接上屏（commitCharAt 会走 commitText，学习/清理/切回字母键盘都在里面）
+            // 单字直接上屏（commitCharAt 会走 commitText，学习/清理/切回字母键盘都在里面）
             commitCharAt(ch, strokeSyllable)
             return
         }
 
-        // 多音节：替换预览里的字，自动前进到下一个（连续改）
-        strokeOrig = items.joinToString("")
-        strokeBase = strokeOrig
-        topCandidateText = strokeBase
-        if (strokeSyllable + 1 < session.pending.size) strokeSyllable++
+        // 多音节：替换预览里的字
+        val text = items.joinToString("")
+        if (strokeSyllable >= session.pending.size - 1) {
+            // **最后一个字选好了 → 整句直接上屏**，不用再按一次空格。
+            // 同时学一条「拼音 → 这句文字」：下次打同样的拼音，
+            // 候选第一就是它，不用再进来按辅码（需求 4）。
+            commitStrokeText(text)
+            return
+        }
+
+        // 还没到最后一个字：替换预览里的字，自动前进到下一个（连续改）
+        strokeOrig = text
+        strokeBase = text
+        topCandidateText = text
+        strokeSyllable++
         strokeInput = ""
         lastCandidateSig = null
         renderCandidates()
+    }
+
+    /**
+     * 辅码界面把整句上屏。
+     *
+     * 除了走正常的上屏流程，还把「这一串拼音 → 用户最后确认的这句文字」
+     * 记进自学习词库——辅码改出来的字跟词库默认不一样，
+     * 不学的话下次纯拼音打出来还是默认的那条（需求 4）。
+     */
+    private fun commitStrokeText(text: String) {
+        if (text.isEmpty()) return
+        val pinyin = session.pending.map { it.syllable ?: "" }.joinToString("")
+        val units = if (pinyin.isEmpty() || text.length < 2) null else listOf(pinyin to text)
+        commitText(text, units = units, split = false)
     }
 
     /** 手指抬起后延迟一点再吸附——手一抬就跳会让用户以为误触。 */
@@ -3989,7 +4112,16 @@ class ShuangpinImeService : InputMethodService() {
         }
         if (learn) {
             val learnUnits = units ?: learningUnits(text, consumed, split)
-            learnCommit(text, learnUnits)
+            if (learnUnits.isEmpty() && pinyin.isNotEmpty() && text.length >= 2) {
+                // 字音对不齐（例如词库里的长词「你好吗」只覆盖两个音节，
+                // 或者分段提交时前一段自己覆盖了多个字），拆不出「拼音 → 词」。
+                // 但**用户这次确实把这段文字打出来了**：整条记下来，
+                // 下次同样的拼音就能直接出它（需求：「上次打过的词/句第二次排第一」）。
+                // 只记当前这一段，不把 roundCommitted 拼进来——拼进来可能对不上。
+                learnCommit(text, listOf(pinyin to text))
+            } else {
+                learnCommit(text, learnUnits)
+            }
             // **组合学习**：上一块 + 这一块 一起记一条（见 learnCombination）
             learnCombination(pinyin, text)
         }
@@ -4059,10 +4191,23 @@ class ShuangpinImeService : InputMethodService() {
         val out = ArrayList<Pair<String, String>>()
         // 整句一条
         out += syllables.joinToString("") to fullText
-        // 按分词拆开，一个词一条
+        // 按分词边界拆开，一个词一条。
+        //
+        // ⚠ **切的是用户上屏的 [fullText]，不是词库分词给出的 word**。
+        // 词库分词是“默认会打什么”（zhaoxian → 「招贤」），
+        // 用户实际挑的可能不一样（「找闲」）。如果学词库那一份，
+        // 就等于**每上屏一次，旧词的次数也 +1**：用户打了几次「找闲」，
+        // 「招贤」的 count 也跟着涨，最后一次学习又落在同一毫秒，
+        // 排序并列时次数多的「招贤」反而排第一
+        // （用户反馈：第一次打「找闲」，第二次第一个却是「招贤」）。
         if (split) {
-            for ((pinyin, word) in engine.segmentUnits(syllables)) {
-                if (word.length >= 2 && word != fullText) out += pinyin to word
+            for (unit in engine.segmentUnitSpans(syllables)) {
+                val len = unit.word.length
+                if (len < 2) continue
+                val end = (unit.start + len).coerceAtMost(fullText.length)
+                if (unit.start < 0 || end <= unit.start) continue
+                val word = fullText.substring(unit.start, end)
+                if (word.length >= 2 && word != fullText) out += unit.pinyin to word
             }
         }
         return out
@@ -4168,8 +4313,17 @@ class ShuangpinImeService : InputMethodService() {
     }
 
     private fun onSpacePressed() {
-        // 形码屏按空格：把「这两笔 + 预览里的字」记进习惯
-        if (strokeMode) learnStrokePreview()
+        if (strokeMode) {
+            // 长按笔画键盘滑出来、蓝底高亮的那个字 → 空格**就选它**，
+            // 效果跟手指点候选字一模一样（用户要求）。
+            val highlighted = strokeCharItems.getOrNull(strokeCharIndex)
+            if (highlighted != null) {
+                pickStrokeChar(highlighted)
+                return
+            }
+            // 没高亮：把「这两笔 + 预览里的字」记进习惯
+            learnStrokePreview()
+        }
         // ① 滑选中了某条 → 空格上屏**选中的那条**
         if (commitSelectedCandidate()) return
         // ② 正在打拼音（有待上屏的候选）→ 空格上屏**第一候选**（双拼的老规矩）
@@ -4226,10 +4380,15 @@ class ShuangpinImeService : InputMethodService() {
     private fun commitTopCandidate(includeNextWord: Boolean = true): Boolean {
         val top = topCandidateText
         if (top != null && session.pending.isNotEmpty()) {
-            // **空格上屏第一候选是默认行为，没有「选择信号」**：
-            // 不记进自学习词库，否则每个常用词第一次之后都会变成 USER 候选。
-            // 用户点选/滑选的候选走的不是这条（commitChip → commitText 默认学）。
-            commitText(top, learn = false)
+            // **空格上屏也要学**：用户按空格上屏了这条，就是「这次打的拼音
+            // 应该出来这个文字」的明确信号。
+            // 以前这里 learn = false（怕每个常用词都变成 USER 候选），
+            // 结果就是「上次空格上屏的词/句，第二次打同样的拼音不再排第一」
+            // （用户反馈）。用户词库按「最近用」排序，只要学就能回到首位。
+            //
+            // split = false：只学整条「拼音 → 文字」。拆词用的是词库自己的
+            // 分词文本，跟用户实际选的不是一回事，容易学错（详见 learningUnits）。
+            commitText(top, split = false)
             return true
         }
         if (includeNextWord && top != null &&
