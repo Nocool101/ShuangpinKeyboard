@@ -4566,11 +4566,18 @@ class ShuangpinImeService : InputMethodService() {
                 return
             }
         }
-        // 没有待上屏的输入，但候选栏里还挂着联想词：
-        // 这一下退格先把联想清掉（并停掉在途的云端请求），
-        // 而不是去删宿主里的字——用户按退格就是想「把这儿的联想清掉」。
+        // 没有待上屏的输入，但候选栏里还挂着联想 / 云端纠错：
+        // 这一下退格先把候选栏收干净，而不是去删宿主里的字——
+        // 用户按退格就是想「把这儿的联想清掉」。
+        //
+        // ⚠ **correctionFixed 也必须清**。以前只调 resetLexeme()，
+        // 而 resetLexeme 按设计不动整句纠错（那是针对已上屏文字的），
+        // 于是 hasLexeme 一直为真：每次退格都只清 nextWords 然后 return，
+        // 纠错建议永远挂在候选栏，宿主里的字一个都删不掉
+        // （用户反馈「退格键无法使用」）。退格要删东西，纠错必须先让路。
         if (hasLexeme) {
             resetLexeme()
+            correctionFixed = null
             refresh()
             return
         }
