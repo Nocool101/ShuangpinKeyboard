@@ -2,7 +2,9 @@ package com.shuangpin.ime
 
 import android.app.Activity
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -30,7 +32,12 @@ import com.shuangpin.engine.LexemeRequest
 import com.shuangpin.ime.voice.AsrConfig
 import com.shuangpin.ime.voice.HttpAsrEngine
 import com.shuangpin.ime.voice.VolcAsrEngine
+import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 输入法设置。
@@ -106,6 +113,9 @@ class SettingsActivity : Activity() {
                 setTextColor(Color.parseColor("#5B6472"))
             }
         )
+        root.addView(divider())
+
+        buildBackupSection(root)
         root.addView(divider())
 
         buildLayoutSection(root)
@@ -352,6 +362,39 @@ class SettingsActivity : Activity() {
                     setContentView(buildUi())
                 }
             }
+        )
+        root.addView(
+            buttonRow(
+                listOf(
+                    "导出已学词条" to { exportUserDict() },
+                    "导入已学词条" to { importUserDict() },
+                )
+            )
+        )
+    }
+
+    /**
+     * **备份与恢复**：换机时把设置搬过去。
+     *
+     * 配置和已学词条分开导出：配置里有 API Key，词条是用户自己的打字习惯，
+     * 有人只想搬其中一个。
+     */
+    private fun buildBackupSection(root: LinearLayout) {
+        root.addView(sectionTitle("备份与恢复"))
+        root.addView(
+            hint(
+                "换机时把设置导出成一个文件，在新手机上导回来就行。\n" +
+                    "⚠ 配置文件里有云端和语音的 API Key，导出后不要发给别人。\n" +
+                    "已学词条（词库、单字偏好、笔顺习惯）在下面的「自学习词库」里单独导出。"
+            )
+        )
+        root.addView(
+            buttonRow(
+                listOf(
+                    "导出配置" to { exportConfig() },
+                    "导入配置" to { importConfig() },
+                )
+            )
         )
     }
 
@@ -701,6 +744,249 @@ class SettingsActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
+    // 备份与恢复：配置文件 / 已学词条
+    // ------------------------------------------------------------------
+
+    /** 导出**配置**。先把输入框里的内容落盘，导出的才是用户眼前这份。 */
+    private fun exportConfig() {
+        save()
+        startForResult(
+            Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/json"
+                putExtra(Intent.EXTRA_TITLE, "双拼输入法-配置-${stamp()}.json")
+            },
+            REQ_EXPORT_CONFIG,
+        )
+    }
+
+    private fun importConfig() {
+        startForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                // 不用 application/json 过滤：不同文件管理器对 MIME 的判断不一致，
+                // 用 */* 才能保证用户自己选的备份文件不会被筛掉。内容在导入时校验。
+                type = "*/*"
+            },
+            REQ_IMPORT_CONFIG,
+        )
+    }
+
+    private fun exportUserDict() {
+        startForResult(
+            Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/json"
+                putExtra(Intent.EXTRA_TITLE, "双拼输入法-已学词条-${stamp()}.json")
+            },
+            REQ_EXPORT_DICT,
+        )
+    }
+
+    private fun importUserDict() {
+        startForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            },
+            REQ_IMPORT_DICT,
+        )
+    }
+
+    private fun startForResult(intent: Intent, code: Int) {
+        try {
+            startActivityForResult(intent, code)
+        } catch (t: Throwable) {
+            toast("打不开文件选择器：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            when (requestCode) {
+                REQ_EXPORT_CONFIG -> {
+                    writeText(uri, configJson())
+                    toast("配置已导出")
+                }
+
+                REQ_EXPORT_DICT -> {
+                    writeText(uri, userDictJson())
+                    toast("已学词条已导出")
+                }
+
+                REQ_IMPORT_CONFIG -> confirmImportConfig(uri)
+                REQ_IMPORT_DICT -> confirmImportUserDict(uri)
+            }
+        } catch (t: Throwable) {
+            toast("操作失败：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /** 配置文件的 JSON。 */
+    private fun configJson(): String {
+        val values = JSONObject()
+        for ((key, value) in settings.exportValues()) {
+            when (value) {
+                is Boolean, is Float, is Int, is Long, is String -> values.put(key, value)
+                // StringSet 之类的类型目前用不上；真加的话要跟着改 importValues，
+                // 先按字符串兜底，至少不会把文件写崩。
+                else -> values.put(key, value.toString())
+            }
+        }
+        return JSONObject().apply {
+            put("type", BACKUP_TYPE)
+            put("version", BACKUP_VERSION)
+            put("scope", SCOPE_CONFIG)
+            put("exportedAt", stampHuman())
+            put("settings", values)
+        }.toString(2)
+    }
+
+    /** 已学词条的 JSON：三个 TSV 文件原样打包。 */
+    private fun userDictJson(): String {
+        val files = JSONObject()
+        for (file in listOf(userDictFile(), charPrefFile(), strokeHabitFile())) {
+            files.put(file.name, if (file.exists()) file.readText(Charsets.UTF_8) else "")
+        }
+        return JSONObject().apply {
+            put("type", BACKUP_TYPE)
+            put("version", BACKUP_VERSION)
+            put("scope", SCOPE_USERDICT)
+            put("exportedAt", stampHuman())
+            put("files", files)
+        }.toString(2)
+    }
+
+    /** 解析配置备份；校验失败就抛异常（调用处统一弹提示）。 */
+    private fun parseConfig(text: String): Map<String, Any?> {
+        val obj = JSONObject(text)
+        requireBackup(obj, SCOPE_CONFIG, "配置")
+        val values = obj.optJSONObject("settings")
+            ?: throw IllegalArgumentException("备份里没有 settings")
+        val out = HashMap<String, Any?>()
+        for (key in values.keys()) {
+            val value = values.opt(key) ?: continue
+            out[key] = value
+        }
+        return out
+    }
+
+    /** 解析词条备份。 */
+    private fun parseUserDict(text: String): Map<String, String> {
+        val obj = JSONObject(text)
+        requireBackup(obj, SCOPE_USERDICT, "已学词条")
+        val files = obj.optJSONObject("files")
+            ?: throw IllegalArgumentException("备份里没有 files")
+        val out = HashMap<String, String>()
+        for (name in listOf(
+            ImeSettings.USER_DICT_FILE,
+            ImeSettings.CHAR_PREF_FILE,
+            ImeSettings.STROKE_HABIT_FILE,
+        )) {
+            if (files.has(name)) out[name] = files.optString(name, "")
+        }
+        if (out.isEmpty()) throw IllegalArgumentException("备份里没有可导入的词库文件")
+        return out
+    }
+
+    private fun requireBackup(obj: JSONObject, scope: String, what: String) {
+        if (obj.optString("type") != BACKUP_TYPE) {
+            throw IllegalArgumentException("不是双拼输入法的备份文件")
+        }
+        if (obj.optInt("version", 0) != BACKUP_VERSION) {
+            throw IllegalArgumentException("备份版本不支持（需要 v$BACKUP_VERSION）")
+        }
+        val actual = obj.optString("scope")
+        if (actual != scope) {
+            val other = if (actual == SCOPE_CONFIG) "配置备份" else "已学词条备份"
+            throw IllegalArgumentException("这是${other}，不是${what}备份")
+        }
+    }
+
+    private fun confirmImportConfig(uri: Uri) {
+        val values = parseConfig(readText(uri))
+        android.app.AlertDialog.Builder(this)
+            .setTitle("导入配置")
+            .setMessage(
+                "会用备份里的设置覆盖本机同名的项（备份里没有的项保持不动）。\n" +
+                    "导入后重新弹出键盘生效。"
+            )
+            .setPositiveButton("导入") { _, _ ->
+                settings.importValues(values)
+                // 重建一份：导入的值要立刻体现在这一屏上
+                settings = ImeSettings(this)
+                setContentView(buildUi())
+                toast("配置已导入；重新弹出键盘后生效")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun confirmImportUserDict(uri: Uri) {
+        val files = parseUserDict(readText(uri))
+        android.app.AlertDialog.Builder(this)
+            .setTitle("导入已学词条")
+            .setMessage(
+                "会用备份覆盖本机的已学词条（词库、单字偏好、笔顺习惯）。\n" +
+                    "导入后重新弹出键盘生效。"
+            )
+            .setPositiveButton("导入") { _, _ ->
+                try {
+                    // 先把服务旧词库内存里的记录落盘：
+                    // 不先写下去，它之后那次自动 flush 会把刚导入的文件覆盖回旧数据。
+                    ShuangpinImeService.instance?.flushUserDict()
+                    for ((name, content) in files) {
+                        writeFileAtomically(File(filesDir, name), content)
+                    }
+                    // 服务在跑就立刻重载：不用等用户切输入法/重启手机，
+                    // 新词库马上参与候选排序。
+                    ShuangpinImeService.instance?.reloadUserDict()
+                    setContentView(buildUi())
+                    toast("已学词条已导入；已生效")
+                } catch (t: Throwable) {
+                    toast("导入失败：${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 写词库文件：先写临时文件再改名，写到一半出错也不弄坏原文件。 */
+    private fun writeFileAtomically(file: File, content: String) {
+        val tmp = File(file.parentFile, file.name + ".import.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            file.delete()
+            if (!tmp.renameTo(file)) throw IOException("写不进去：${file.name}")
+        }
+    }
+
+    private fun writeText(uri: Uri, text: String) {
+        val out = contentResolver.openOutputStream(uri)
+            ?: throw IOException("打不开导出文件")
+        out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+    }
+
+    private fun readText(uri: Uri): String {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw IOException("打不开备份文件")
+        return input.use { it.readBytes().toString(Charsets.UTF_8) }
+    }
+
+    private fun toast(text: String) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    }
+
+    private fun stamp(): String =
+        SimpleDateFormat("yyyyMMdd-HHmm", Locale.CHINA).format(Date())
+
+    private fun stampHuman(): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+
+    // ------------------------------------------------------------------
     // 保存与测试
     // ------------------------------------------------------------------
     private fun save() {
@@ -852,6 +1138,23 @@ class SettingsActivity : Activity() {
         ).also { it.topMargin = dp(12); it.bottomMargin = dp(4) }
     }
 
+    /** 一行等宽的按钮（导出 / 导入这种成对的操作）。 */
+    private fun buttonRow(items: List<Pair<String, () -> Unit>>): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        items.forEachIndexed { i, (label, action) ->
+            row.addView(
+                Button(this).apply {
+                    text = label
+                    setOnClickListener { action() }
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).also {
+                    if (i < items.size - 1) it.rightMargin = dp(8)
+                },
+            )
+        }
+        return row
+    }
+
     private fun switchRow(
         title: String,
         desc: String,
@@ -939,6 +1242,23 @@ class SettingsActivity : Activity() {
 
     companion object {
         private const val REQ_MIC = 1001
+
+        // 文件选择器的请求码（不能和 REQ_MIC 撞）
+        private const val REQ_EXPORT_CONFIG = 1002
+        private const val REQ_IMPORT_CONFIG = 1003
+        private const val REQ_EXPORT_DICT = 1004
+        private const val REQ_IMPORT_DICT = 1005
+
+        /**
+         * 备份文件的标识。
+         *
+         * 导入时必须校验这两项：用户可能选错文件，
+         * 把别的 JSON 当配置写进 prefs 会把整个键盘写坏。
+         */
+        private const val BACKUP_TYPE = "shuangpin-ime-backup"
+        private const val BACKUP_VERSION = 1
+        private const val SCOPE_CONFIG = "config"
+        private const val SCOPE_USERDICT = "userdict"
 
         /**
          * 语音识别的服务商预设。

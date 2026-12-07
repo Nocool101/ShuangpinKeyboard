@@ -280,6 +280,42 @@ class ImeSettings(context: Context) {
     // ------------------------------------------------------------------
 
     /**
+     * **导出**：当前全部已保存的设置，给配置备份用。
+     *
+     * 去掉 `migrated.legacy`：那是本机的内部迁移标记，
+     * 搬到另一台设备上没意义，写进去还会让新机误以为已经迁过了。
+     */
+    fun exportValues(): Map<String, Any?> =
+        prefs.all.filterKeys { it != KEY_MIGRATED }
+
+    /**
+     * **导入**：用备份里的值覆盖设置。
+     *
+     * 只覆盖备份里有的 key：备份没带的项保持本机原样
+     * （换机时那一项没备份到，不至于把新机配置也弄丢）。
+     * `migrated.legacy` 永远不写。
+     */
+    fun importValues(values: Map<String, Any?>) {
+        val editor = prefs.edit()
+        for ((key, value) in values) {
+            if (key == KEY_MIGRATED) continue
+            when (value) {
+                is Boolean -> editor.putBoolean(key, value)
+                is Float -> editor.putFloat(key, value)
+                // JSON 里的数字一律解析成 Double/Long；Float 配置（
+                // 键盘高度、宽度比例、温度）到这里要转回 Float。
+                is Double -> editor.putFloat(key, value.toFloat())
+                is Int -> editor.putInt(key, value)
+                is Long -> editor.putLong(key, value)
+                is String -> editor.putString(key, value)
+                // 其它类型（StringSet 等）目前没有；有也要显式支持，
+                // 不能悄悄转成字符串把配置写坏。
+            }
+        }
+        editor.apply()
+    }
+
+    /**
      * 把老版本的配置搬过来。
      *
      * 以前没有设置界面，云端联想是用 adb 往 `lexeme.xml` 里写的

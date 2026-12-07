@@ -258,6 +258,16 @@ class ShuangpinImeService : InputMethodService() {
      */
     private var punctSuppressedAt: String? = null
 
+    /**
+     * 候选栏里的**联想内容被退格收起了**。
+     *
+     * 用户在没有拼音输入的时候按退格，要的是「把候选栏里这些联想词 / 句子 / 标点
+     * 全部收掉」，不是「删一个字、然后马上又联想回来」。
+     * 所以收起之后要一直保持：不显示、不重新请求，**直到用户真正开始下一次输入**
+     * （按拼音字母、上屏原始字符、上屏新内容、换输入框）。
+     */
+    private var suggestionsDismissed = false
+
     /** 辅码作用的音节序号（长句里就是「选中了第几个字」）。 */
     private var strokeSyllable = 0
 
@@ -651,12 +661,7 @@ class ShuangpinImeService : InputMethodService() {
             engine.dictionary = dictionary
             // 用户自学习词库跟着一块儿加载：文件很小，
             // 但没必要为它挡一下输入法启动。
-            val dict = FileUserDict(File(filesDir, ImeSettings.USER_DICT_FILE))
-            userDict = dict
-            engine.userDict = dict
-            val pref = FileCharPreference(File(filesDir, ImeSettings.CHAR_PREF_FILE))
-            charPref = pref
-            engine.charPreference = pref
+            loadUserDict()
             // 辅码表（20k 行）：跟词库一起在后台读，不挡输入法启动。
             val strokesTable = StrokeData.parse(DataLoader().lines("strokes.txt"))
             mainHandler.post {
@@ -668,6 +673,51 @@ class ShuangpinImeService : InputMethodService() {
             name = "shuangpin-dict"
             isDaemon = true
             start()
+        }
+        instance = this
+    }
+
+    /**
+     * 加载用户自学习词库 / 单字偏好 / 笔顺习惯。
+     *
+     * 启动时在后台线程调一次；设置页导入词条后也会调（见 [reloadUserDict]）。
+     * 三个文件都很小（当前实际几万字节），同步读不会卡输入。
+     */
+    private fun loadUserDict() {
+        val dict = FileUserDict(File(filesDir, ImeSettings.USER_DICT_FILE))
+        userDict = dict
+        engine.userDict = dict
+        val pref = FileCharPreference(File(filesDir, ImeSettings.CHAR_PREF_FILE))
+        charPref = pref
+        engine.charPreference = pref
+        strokeHabit = StrokeHabit(File(filesDir, ImeSettings.STROKE_HABIT_FILE))
+    }
+
+    /**
+     * **设置页导入词条后重载**（同一个进程，直接调）。
+     *
+     * 导入前要先 [flushUserDict]：旧词库内存里可能还有没落盘的记录，
+     * 不先写下去，之后那次 flush 会把刚导入的文件覆盖回旧数据。
+     */
+    fun reloadUserDict() {
+        try {
+            userDict?.flush()
+            charPref?.flush()
+        } catch (ignored: Throwable) {
+            // flush 失败不影响重载
+        }
+        loadUserDict()
+        mainHandler.post { refresh() }
+    }
+
+    /** 导入词条前：把旧词库内存里的记录先落盘，别让它覆盖导入的文件。 */
+    fun flushUserDict() {
+        try {
+            userDict?.flush()
+            charPref?.flush()
+            strokeHabit?.flush()
+        } catch (ignored: Throwable) {
+            // 同上：落盘失败不是致命错误
         }
     }
 
@@ -682,6 +732,8 @@ class ShuangpinImeService : InputMethodService() {
         // 用户词库落盘：服务被杀之前把刚学的词写下去
         userDict?.flush()
         charPref?.flush()
+        strokeHabit?.flush()
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
@@ -1035,6 +1087,8 @@ class ShuangpinImeService : InputMethodService() {
                 if (voice?.isRecording == true) return
                 // 笔画屏没有字母键；真有字母进来也不能当拼音（会把拼音串打乱）
                 if (strokeMode) return
+                // 开始下一轮输入了：退格收起的联想可以恢复
+                suggestionsDismissed = false
                 session.pressKey(key)
                 // 新一轮输入：逐字修改的结果作废（候选全变了，改了也没意义）
                 charEdits.clear()
@@ -1058,6 +1112,8 @@ class ShuangpinImeService : InputMethodService() {
                     appendStroke(text)
                     return
                 }
+                // 原始字符也是「下一次输入」，收起过的联想可以恢复
+                suggestionsDismissed = false
                 // 数字/符号/英文**直接上屏**，不用再按一次空格。
                 // 双拼的中文输入要靠空格确认整句，但这些字符没有「候选」可言，
                 // 按一下才上屏太反直觉（用户反馈「必须按一下空格键，否则不能上屏」）。
@@ -1557,7 +1613,9 @@ class ShuangpinImeService : InputMethodService() {
         lastCommitPinyin = null
         lastCommitText = null
         localNextWords = emptyList()
-        // 换了一个输入框：上一处的联想一个字都不该带过来
+        // 换了一个输入框：上一处的联想一个字都不该带过来，
+        // 退格收起联想的标记也同样作废（这是新的输入框）
+        suggestionsDismissed = false
         resetLexeme()
 
         val inputType = info?.inputType ?: 0
@@ -3676,6 +3734,8 @@ class ShuangpinImeService : InputMethodService() {
         pinyin: String? = null,
     ) {
         if (text.isEmpty()) return
+        // 上屏了新内容 = 新一轮开始，退格收起的联想可以恢复
+        suggestionsDismissed = false
         val ic = currentInputConnection ?: return
         // 上屏 = 这一轮结束，形码模式跟着收掉（它只对刚上屏的这串拼音有效）
         resetStrokeState()
@@ -3717,6 +3777,8 @@ class ShuangpinImeService : InputMethodService() {
     private fun requestNextWords() {
         val lc = lexeme ?: return
         if (!lc.enabled) return
+        // 用户已用退格收起联想：不要再问
+        if (suggestionsDismissed) return
         val ctx = committedText.toString()
         if (ctx.none { it.code in 0x4E00..0x9FFF }) return
         val s = settings ?: return
@@ -3742,6 +3804,8 @@ class ShuangpinImeService : InputMethodService() {
             val cleaned = NextWords.clean(words, sentCtx)
             if (cleaned.isEmpty()) return@request
             mainHandler.post {
+                // 用户已经用退格把联想收起了：晚到的回复不能再塞回来
+                if (suggestionsDismissed) return@post
                 // 期间用户已经开始了新一轮输入 → 这个建议过时了，丢掉
                 if (session.pending.isNotEmpty()) return@post
                 nextWords = cleaned
@@ -3764,6 +3828,8 @@ class ShuangpinImeService : InputMethodService() {
     private fun requestCloudDisambiguation() {
         val lc = lexeme ?: return
         if (!lc.enabled) return
+        // 用户已用退格收起联想：不要再问
+        if (suggestionsDismissed) return
         // 拼音还是半截的时候问了也没意义——至少要有一个完整的音节
         if (session.stage != InputStage.SYLLABLE) return
         val pinyin = session.pinyin
@@ -3785,6 +3851,8 @@ class ShuangpinImeService : InputMethodService() {
         ) { words ->
             if (words.isEmpty()) return@request
             mainHandler.post {
+                // 用户已用退格收起联想：晚到的消歧结果不能塞回来
+                if (suggestionsDismissed) return@post
                 // 已经换了输入 → 这个消歧结果作废
                 if (session.pinyin != pinyin) return@post
                 cloudBoost = words
@@ -3893,6 +3961,8 @@ class ShuangpinImeService : InputMethodService() {
      * 是逗号类连词 → `，`，其它 → `。`。
      */
     private fun smartPunctuation(): String? {
+        // 用户刚用退格把联想全收起了：下一轮输入之前不再推荐标点
+        if (suggestionsDismissed) return null
         if (session.pending.isNotEmpty() || composing.isNotEmpty()) return null
         val text = committedText.toString()
         // 用户刚退格「收起」过这条建议：同一段上文不再重复推荐
@@ -4058,6 +4128,8 @@ class ShuangpinImeService : InputMethodService() {
      */
     private fun commitRaw(text: String) {
         if (text.isEmpty()) return
+        // 上屏原始字符也是新一轮开始，收起过的联想可以恢复
+        suggestionsDismissed = false
         // 原始字符会把上下文打断，形码模式也收掉
         resetStrokeState()
         // 原始字符也是一轮的结束，下一轮候选从第一页开始
@@ -4532,21 +4604,29 @@ class ShuangpinImeService : InputMethodService() {
         // 退格一次就把剪贴板候选收起来——
         // 它是一次性的，不能一直占着候选栏最前面（用户反馈）。
         dismissClipboard()
-        // 候选栏里是**还没上屏的智能标点**：这一下退格先把建议收掉，不删宿主文字。
-        // 用户反馈「智能推荐的标点符号无法用退格键删除」——它其实还没上屏，
-        // 直接删字会让「。」一直挂在候选栏，看起来永远删不掉。
-        if (!rawMode && session.pending.isEmpty() &&
-            session.stage == InputStage.INITIAL &&
-            candidateItems.firstOrNull()?.kind == CandidateKind.PUNCT
-        ) {
-            punctSuppressedAt = committedText.toString()
-            lastCandidateSig = null
-            renderCandidates()
-            return
-        }
         if (rawMode) {
             // 原始字符是直接上屏的，退格直接删宿主里的一个字
             currentInputConnection?.deleteSurroundingText(1, 0)
+            return
+        }
+        // **没有拼音输入、候选栏里挂着联想**（下一词 / 整句 / 标点 / 纠错）：
+        // 一下退格把它们**全部收起来**（不只是清掉，还要**不再重新联想**，
+        // 直到用户开始下一次输入——用户要求：删完后不要马上又联想回来）。
+        //
+        // 以前只清 nextWords、留下 correctionFixed，或者标点单独清，
+        // 每次退格都只收一条然后 return，字一个都删不掉
+        // （用户反馈「退格键无法使用」）。
+        if (session.pending.isEmpty() && session.stage == InputStage.INITIAL &&
+            (hasLexeme || smartPunctuation() != null)
+        ) {
+            resetLexeme()
+            correctionFixed = null
+            correctionTarget = null
+            // 兼容老的标点抑制：同一段上文不推荐
+            punctSuppressedAt = committedText.toString()
+            suggestionsDismissed = true
+            lastCandidateSig = null
+            renderCandidates()
             return
         }
         val ic = currentInputConnection ?: return
@@ -4565,21 +4645,6 @@ class ShuangpinImeService : InputMethodService() {
                 refresh()
                 return
             }
-        }
-        // 没有待上屏的输入，但候选栏里还挂着联想 / 云端纠错：
-        // 这一下退格先把候选栏收干净，而不是去删宿主里的字——
-        // 用户按退格就是想「把这儿的联想清掉」。
-        //
-        // ⚠ **correctionFixed 也必须清**。以前只调 resetLexeme()，
-        // 而 resetLexeme 按设计不动整句纠错（那是针对已上屏文字的），
-        // 于是 hasLexeme 一直为真：每次退格都只清 nextWords 然后 return，
-        // 纠错建议永远挂在候选栏，宿主里的字一个都删不掉
-        // （用户反馈「退格键无法使用」）。退格要删东西，纠错必须先让路。
-        if (hasLexeme) {
-            resetLexeme()
-            correctionFixed = null
-            refresh()
-            return
         }
         // 删宿主应用里的一个字
         val before = hostTextBeforeCursor()
@@ -4806,6 +4871,8 @@ class ShuangpinImeService : InputMethodService() {
         val s = settings ?: return
         val lc = lexeme ?: return
         if (!s.correctEnabled || !lc.enabled) return
+        // 用户已用退格收起联想：纠错建议也一并收起，不再问
+        if (suggestionsDismissed) return
         if (text.length < MIN_CORRECT_CHARS) return
         if (text.any { it.code !in 0x4E00..0x9FFF }) return   // 含英文/数字的不纠
         // 上文 = 刚才那段之前的内容
@@ -4825,6 +4892,8 @@ class ShuangpinImeService : InputMethodService() {
             val fixed = words.firstOrNull()?.trim()
             if (fixed.isNullOrEmpty() || fixed == text) return@request
             mainHandler.post {
+                // 用户已用退格收起联想：晚到的纠错建议不挂到候选栏
+                if (suggestionsDismissed) return@post
                 // 期间用户又改了这段文字 → 作废
                 if (!committedText.toString().endsWith(text)) return@post
                 correctionTarget = text
@@ -5140,7 +5209,19 @@ class ShuangpinImeService : InputMethodService() {
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
-    private companion object {
+    companion object {
+        /**
+         * 当前运行的输入法服务实例。
+         *
+         * 设置页跟输入法**同一个进程**（manifest 里没给 service 加 `android:process`），
+         * 所以设置页导入词条后可以直接调 [flushUserDict] / [reloadUserDict]，
+         * 让新词库立刻生效，不用等用户切输入法或重启手机。
+         *
+         * 服务没在跑时是 null：那时只写文件就行，下次启动会读新的。
+         */
+        @Volatile
+        var instance: ShuangpinImeService? = null
+            private set
         /** 日志标签。 */
         private const val TAG = "ShuangpinIME"
 
