@@ -369,11 +369,13 @@ pwsh -File tools/extract_data.ps1
 ├── tools/
 │   ├── extract_data.ps1       # 从 index.html 抽键位表/音节表
 │   ├── import_dict.mjs        # rime-ice 词库 → phrases.txt / chars.txt
+│   ├── import_bigram.mjs      # rime-octagram-data → bigrams.bin（本地 n-gram 搭配表）
 │   ├── lexeme_server.mjs      # 云端联想服务（key 留在服务端）
 │   └── prototype_check.mjs    # 原型自检，30 条断言
 └── android/
     ├── engine/                # 纯 JVM：引擎 + 数据
     │   ├── Data.kt            # 数据结构 + 资源加载
+    │   ├── Bigram.kt          # 紧凑本地 n-gram 搭配存储（SHPBIG01 二分查找）
     │   ├── Engine.kt          # 引擎、分词、候选装配
     │   ├── Typos.kt           # 本地拼音容错（近音 + 换韵母/声母手误）
     │   ├── UserDict.kt        # 自学习词库（拼音 → 词）
@@ -408,9 +410,9 @@ resolveFinals("b") -> {
 
 ### 整句：分词 + 组句
 
-把音节切成词再拼成句子，一个经典 DP：候选来自词库（单音节且词库没有时回退到该音节最高频的字），打分 = 词频分数 + 长词加分 − 分词罚分。参数是 `tools/segment_eval.mjs` 在 23 句真实句子上网格搜出来的。
+把音节切成词再拼成句子，一个经典 DP：候选来自词库（单音节且词库没有时回退到该音节最高频的字），打分 = 词频分数 + 长词加分 − 分词罚分 + 本地 n-gram 搭配加分（`BigramStore`，75 万条简体搭配，5.72 MB 零分配二分查找）。参数经离线评测网格调优。
 
-实测准确率约 87%。纯 unigram 打分有天然局限——分不出上下文差别，这类要靠 n-gram 整句模型。
+接入轻量本地 n-gram 后，在 58 句全拼评测集（`sentences-v1.tsv`）上整句准确率由纯 unigram 的 81.0%（47/58，字准 95.5%）提升至 **87.9%**（51/58，字准 **97.2%**）；跨词上下文选词与句内消歧均纯本地离线完成。
 
 原来 DP 只给一条最优切分，等长候选几乎总是只有一条（实测中位 1 个），用户没得选，重排模型也没东西可排。现在用 DAG 上的 K-best DP，每个位置保留 K 条路径。因为一个音节对应一个字，每条切分出来的整句长度都等于音节数，天然是等长候选。
 
@@ -549,6 +551,7 @@ JVM 基线（`DictionaryLoadBenchmark` 自动测，本机实测），安卓 ART 
 |---|---|---|
 | 本项目源码 | **GPL-3.0** | 引擎 + 安卓外壳 + 工具链 |
 | 词库数据（`phrases.txt` / `chars.txt`） | **GPL-3.0** | 来自 rime-ice，这条决定了整个项目的许可 |
+| 本地 n-gram 搭配表（`bigrams.bin`） | **LGPL-3.0** | 裁剪自 `lotem/rime-octagram-data`（`zh-hans-t-essay-bgw.gram`） |
 | 端侧重排模型（`lm_step.ort`） | **Apache-2.0** | 来自 chinese-ime-lm，可闭源商用；语料署名见 `android/engine/src/main/resources/ime/reranker/NOTICE` |
 | 语音识别链路（移植自 @科技小辛 的「极简语音输入法」） | **MIT** | 只移植了 HTTP 上传识别一条链路，上游源码不随本仓库分发 |
 | ONNX Runtime | MIT | 端侧重排模型的推理运行时，构建期依赖，不随源码分发 |

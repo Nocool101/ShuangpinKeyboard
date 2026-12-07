@@ -88,6 +88,36 @@ class SegmentBestTest {
     }
 
     @Test
+    fun `备选整句能覆盖长句中的同音词变体`() {
+        val syl = syllables("zhe shi zhi hui")
+        val alts = engine.segmentSentences(syl, 8)
+        assertTrue(
+            "应包含多个同音词组合供重排模型挑选，实际=$alts",
+            alts.any { it.contains("智慧") || it.contains("指挥") } && alts.size >= 3,
+        )
+    }
+
+    @Test
+    fun `单音节不会被双字连写词污染导致整句长度超标`() {
+        val syl = syllables("xian ren fu wo ding jie fa shou")
+        val sent = engine.segmentWords(syl).joinToString("")
+        assertEquals("应为 8 个字且不被 jie->饥饿 撑成 9 个字，实际=$sent", 8, sent.length)
+        assertTrue("应包含仙人抚我顶，实际=$sent", sent.startsWith("仙人抚我顶"))
+    }
+
+    @Test
+    fun `长诗句组合不被端侧重排拆成碎词`() {
+        val s = InputSession(engine)
+        for (syl in syllables("xian ren fu wo ding jie fa shou chang sheng")) {
+            for (ch in engine.encode(syl)) s.pressKey(ch.toString())
+        }
+        val items = Candidates.build(engine, s)
+        val first = items.first()
+        assertEquals("仙人抚我顶结发受长生", first.text)
+        assertTrue("纯长成语/诗句拼接应标记 exact 保护不被重排拆散", first.exact)
+    }
+
+    @Test
     fun `limit 为零时返回空`() {
         val syl = syllables("ni hao")
         assertTrue(engine.segmentSentences(syl, 0).isEmpty())

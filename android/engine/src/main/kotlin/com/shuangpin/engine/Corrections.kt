@@ -56,8 +56,18 @@ object Corrections {
      */
     const val MARGIN = 60
 
+    /** 低频精确命中词允许近音纠错的分数差门槛。 */
+    const val LOW_PHRASE_MARGIN = 20
+
     /** 最多给出几条纠正后的整句。 */
     const val MAX_RESULTS = 2
+
+    private data class WindowFix(
+        val startSyl: Int,
+        val endSyl: Int,
+        val word: String,
+        val gain: Int,
+    )
 
     /**
      * 找出一整句里的错别字。
@@ -70,7 +80,8 @@ object Corrections {
         if (syllables.size < 2) return emptyList()
         val spans = engine.segmentWordSpans(syllables)
         if (spans.isEmpty()) return emptyList()
-        val out = LinkedHashSet<String>()
+
+        val fixes = ArrayList<WindowFix>()
         for (w in spans.indices) {
             var count = 0
             for (end in w until spans.size) {
@@ -80,22 +91,101 @@ object Corrections {
                 val syls = window.flatMap { it.syllables }
                 if (syls.size < 2) continue
                 val key = syls.joinToString("")
-                // 这一段本身就是个词 → 用户打对了
-                if (engine.dictionary.phrases.top(key) != null) continue
-                val corr = Typos.corrections(engine.dictionary, engine.table, syls).firstOrNull() ?: continue
-                // 纠出来的词要**明显更好**才认
+                val topPhrase = engine.dictionary.phrases.top(key)
+                // 常见词本身打对了，不纠；冷门词（< HOIST_MAX_SCORE）且恰好落在单个跨度上，允许近音组尝试纠错
+                if (topPhrase != null &&
+                    (topPhrase.score >= Candidates.HOIST_MAX_SCORE || window.size > 1)
+                ) {
+                    continue
+                }
+                val corrs = Typos.corrections(engine.dictionary, engine.table, syls)
+                if (corrs.isEmpty()) continue
                 val before = window.sumOf { it.edgeScore }
-                val after = corr.score + PinyinEngine.LONG_BONUS * (syls.size - 1) - PinyinEngine.WORD_PENALTY
-                if (after <= before + MARGIN) continue
-                // 把窗口里那些词**换成纠正后的那一个词**
-                // （窗口是「西安 | 日服 | 我顶」，纠正后是「仙人抚我顶」——
-                //  三个词换成一个，不是三个都换成它）
-                out += spans.take(w).joinToString("") { it.word } +
-                    corr.word +
-                    spans.drop(end + 1).joinToString("") { it.word }
-                if (out.size >= MAX_RESULTS) return out.toList()
+                for (corr in corrs) {
+                    if (topPhrase != null && corr.tier != Typos.TIER_NEAR) continue
+                    val after = corr.score + PinyinEngine.LONG_BONUS * (syls.size - 1) - PinyinEngine.WORD_PENALTY
+                    val gain = after - before
+                    val need = if (topPhrase != null) LOW_PHRASE_MARGIN else MARGIN
+                    if (gain > need) {
+                        fixes += WindowFix(
+                            startSyl = spans[w].start,
+                            endSyl = spans[end].start + spans[end].count,
+                            word = corr.word,
+                            gain = gain,
+                        )
+                    }
+                }
+            }
+
+            // 边界逃逸：错词首音节被前一个多音节伪词吞掉时（如「我们仙人抚我顶」被切为「我 | 门限 | 日服 | 我顶」），
+            // 从前一跨度末音节起再试一次纠错窗口。
+            if (w > 0 && spans[w - 1].count >= 2 && (spans[w].count == 1 || spans[w].score < 60)) {
+                val escapeStart = spans[w].start - 1
+                val prevWindowScore = spans[w - 1].edgeScore
+                val prefixSpans = if (escapeStart > 0) {
+                    engine.segmentWordSpans(syllables.subList(0, escapeStart))
+                } else {
+                    emptyList()
+                }
+                val prefixTailScore = prefixSpans.sumOf { it.edgeScore } -
+                    spans.take(w - 1).sumOf { it.edgeScore }
+                for (end in w until spans.size) {
+                    val escapeEnd = spans[end].start + spans[end].count
+                    val len = escapeEnd - escapeStart
+                    if (len > MAX_WINDOW) break
+                    if (len < 2) continue
+                    val syls = syllables.subList(escapeStart, escapeEnd)
+                    val key = syls.joinToString("")
+                    if (engine.dictionary.phrases.top(key) != null) continue
+                    val corrs = Typos.corrections(engine.dictionary, engine.table, syls)
+                    if (corrs.isEmpty()) continue
+                    val before = prevWindowScore + spans.subList(w, end + 1).sumOf { it.edgeScore }
+                    for (corr in corrs) {
+                        val after = prefixTailScore + corr.score +
+                            PinyinEngine.LONG_BONUS * (len - 1) - PinyinEngine.WORD_PENALTY
+                        val gain = after - before
+                        if (gain > MARGIN) {
+                            fixes += WindowFix(escapeStart, escapeEnd, corr.word, gain)
+                        }
+                    }
+                }
             }
         }
+        if (fixes.isEmpty()) return emptyList()
+        fixes.sortByDescending { it.gain }
+
+        val out = LinkedHashSet<String>()
+        val best = fixes.first()
+        // 若存在互不重叠的第二处错词窗口，优先给出双窗口联合纠正与单窗口最优纠正
+        val second = fixes.firstOrNull { it.endSyl <= best.startSyl || it.startSyl >= best.endSyl }
+        if (second != null) {
+            val ordered = if (best.startSyl < second.startSyl) listOf(best, second) else listOf(second, best)
+            out += assembleSentence(engine, syllables, ordered)
+        }
+        for (f in fixes) {
+            if (out.size >= MAX_RESULTS) break
+            out += assembleSentence(engine, syllables, listOf(f))
+        }
         return out.toList()
+    }
+
+    private fun assembleSentence(
+        engine: PinyinEngine,
+        syllables: List<String>,
+        orderedFixes: List<WindowFix>,
+    ): String {
+        val sb = StringBuilder()
+        var pos = 0
+        for (f in orderedFixes) {
+            if (f.startSyl > pos) {
+                sb.append(engine.segmentWords(syllables.subList(pos, f.startSyl)).joinToString(""))
+            }
+            sb.append(f.word)
+            pos = f.endSyl
+        }
+        if (pos < syllables.size) {
+            sb.append(engine.segmentWords(syllables.subList(pos, syllables.size)).joinToString(""))
+        }
+        return sb.toString()
     }
 }

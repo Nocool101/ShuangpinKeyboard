@@ -110,4 +110,34 @@ object Context {
         }
         return found.entries.sortedByDescending { it.value }.take(limit).map { it.key }
     }
+
+    /** 兜底阈值：单字 bigram 加分相对默认首字的净优势达到该分数时才覆盖默认字序。 */
+    private const val BIGRAM_CHAR_MARGIN = 10.0
+
+    /**
+     * 当词库没有跨界词条匹配（如「他把书」+「fang」→「放」）时，
+     * 利用本地搭配表为单音节挑选更贴合上文的字。
+     */
+    fun bigramBoundaryChar(
+        dictionary: Dictionary,
+        prevText: String,
+        curSyllable: String,
+    ): String? {
+        if (dictionary.bigrams.isEmpty() || prevText.isEmpty() || curSyllable.isEmpty()) return null
+        val cands = dictionary.charCandidates(curSyllable)
+        if (cands.size <= 1) return null
+        val topScore = cands[0].score + dictionary.bigrams.collocationBoost(prevText, cands[0].text)
+        var bestText: String? = null
+        var bestScore = topScore
+        val limit = minOf(8, cands.size)
+        for (i in 1 until limit) {
+            val c = cands[i]
+            val s = c.score + dictionary.bigrams.collocationBoost(prevText, c.text)
+            if (s > bestScore) {
+                bestScore = s
+                bestText = c.text
+            }
+        }
+        return if (bestText != null && bestScore - topScore >= BIGRAM_CHAR_MARGIN) bestText else null
+    }
 }

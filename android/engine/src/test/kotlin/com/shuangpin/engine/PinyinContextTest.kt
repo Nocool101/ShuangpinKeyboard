@@ -66,6 +66,28 @@ class PinyinContextTest {
     }
 
     @Test
+    fun `提交前缀后按退格不会进入全灰死键状态`() {
+        typeSyllables("cang", "tian", "zhi", "jian")
+        session.commitPrefix("苍天", 2)
+        assertTrue(session.backspace())
+        assertEquals(InputStage.FINAL, session.stage)
+        assertTrue("退格后应该保留合法韵母可按，不能全灰死锁", session.finals.isNotEmpty())
+        assertEquals("zhij", session.composingText)
+        assertTrue("应该能接着补上韵母", session.pressKey("p"))
+        assertEquals("zhijie", session.pinyin)
+
+        // 零声母音节（没有 initialKey）提交前缀后退格，应退回 INITIAL 而非空 finals 的 FINAL
+        val s2 = InputSession(engine)
+        for (syl in listOf("cang", "tian", "ai")) {
+            for (ch in engine.encode(syl)) s2.pressKey(ch.toString())
+        }
+        s2.commitPrefix("苍天", 2)
+        assertTrue(s2.backspace())
+        assertEquals(InputStage.INITIAL, s2.stage)
+        assertTrue(s2.pressKey("n"))
+    }
+
+    @Test
     fun `提交全部时行为跟以前一样`() {
         typeSyllables("cang", "tian")
         session.commitPrefix("苍天", 2)
@@ -131,6 +153,29 @@ class PinyinContextTest {
         )
         assertTrue("长句里也该纠得出来，实际 $fixed", fixed.isNotEmpty())
         assertEquals("纠错后是「今天仙人抚我顶」", "今天仙人抚我顶", fixed.first())
+    }
+
+    @Test
+    fun `长句里两处独立错词能一并纠出来`() {
+        val fixed = Corrections.forSentence(
+            engine,
+            listOf("jin", "tian", "xian", "ri", "fu", "wo", "ding", "he", "you", "nv", "bie"),
+        )
+        assertTrue("应给出纠错建议，实际 $fixed", fixed.isNotEmpty())
+        assertTrue(
+            "应包含同时纠正两处的整句，实际 $fixed",
+            fixed.any { it.contains("仙人抚我顶") && it.contains("有区别") },
+        )
+    }
+
+    @Test
+    fun `跨伪词边界吞掉首音节的长句也能纠出`() {
+        // 「我们仙人抚我顶」里 men+xian 被误切为「门限」，导致 xianrifuwoding 被切碎
+        val fixed = Corrections.forSentence(
+            engine,
+            listOf("wo", "men", "xian", "ri", "fu", "wo", "ding"),
+        )
+        assertTrue("边界逃逸应能纠出「我们仙人抚我顶」，实际 $fixed", fixed.contains("我们仙人抚我顶"))
     }
 
     @Test

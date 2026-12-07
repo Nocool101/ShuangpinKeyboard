@@ -1,5 +1,7 @@
 package com.shuangpin.engine
 
+import kotlin.math.roundToInt
+
 /**
  * 第二阶段某个键位的解析结果。
  *
@@ -573,6 +575,25 @@ object Candidates {
             }
         }
 
+        val syllables = session.pending.map { it.syllable ?: "" }
+        val ctxText = contextText?.takeIf { it.isNotEmpty() }.orEmpty()
+        val ctxSentenceWords = if (syllables.size > 1) {
+            engine.segmentWords(syllables, contextPrefix = ctxText)
+        } else {
+            emptyList()
+        }
+        val sentence = if (syllables.size <= 1) {
+            session.sentence
+        } else {
+            ctxSentenceWords.joinToString("")
+        }
+        val contextOverrodeExact = exactText != null &&
+            exactText.length <= 3 &&
+            ctxText.isNotEmpty() &&
+            !dictionary.bigrams.isEmpty() &&
+            sentence.isNotEmpty() &&
+            sentence != exactText
+
         // **条件置顶**：纠错候选压过整串命中，当且仅当
         //   - 整串命中不存在（打错成了词库里根本没有的东西），或者
         //   - 整串命中的词频分低于 HOIST_MAX_SCORE（是个冷门词，更可能是错打出来的）
@@ -580,8 +601,11 @@ object Candidates {
             (exactText == null || exactScore < HOIST_MAX_SCORE)
 
         if (hoistCorrections) out += correctionItems
+        if (contextOverrodeExact && seen.add(sentence)) {
+            out += Candidate(sentence, CandidateKind.SENTENCE, context = true)
+        }
         if (exactTaken) {
-            out += Candidate(exactText.orEmpty(), CandidateKind.SENTENCE, exact = true)
+            out += Candidate(exactText.orEmpty(), CandidateKind.SENTENCE, exact = !contextOverrodeExact)
         }
         if (!hoistCorrections) out += correctionItems
 
@@ -607,9 +631,14 @@ object Candidates {
         }
 
         // ② 整句候选（分词后拼起来）
-        val sentence = session.sentence
+        val sentenceSpans = if (sentence.isNotEmpty() && session.pending.size >= 4) {
+            engine.segmentWordSpans(syllables, contextPrefix = ctxText)
+        } else {
+            emptyList()
+        }
+        val pureLongIdioms = sentenceSpans.isNotEmpty() && sentenceSpans.all { it.count >= 4 }
         if (sentence.isNotEmpty() && seen.add(sentence)) {
-            out += Candidate(sentence, CandidateKind.SENTENCE)
+            out += Candidate(sentence, CandidateKind.SENTENCE, exact = pureLongIdioms)
         }
 
         // ③ **分组候选**：按音节分组，一组一组往后排。
@@ -683,7 +712,12 @@ object Candidates {
         }
 
         // ④ 整句的备选切分（等长候选）——重排模型能发挥的地方
-        for (alt in session.alternativeSentences) {
+        val altSentences = if (syllables.size > 1) {
+            engine.segmentSentences(syllables, contextPrefix = ctxText)
+        } else {
+            session.alternativeSentences
+        }
+        for (alt in altSentences) {
             if (seen.add(alt)) out += Candidate(alt, CandidateKind.SENTENCE_ALT)
         }
 
@@ -693,7 +727,8 @@ object Candidates {
         }
 
         // ⑥ 分出来的各个词
-        for (word in session.segmentWords.take(maxPhrase)) {
+        val wordList = if (syllables.size > 1) ctxSentenceWords else session.segmentWords
+        for (word in wordList.take(maxPhrase)) {
             if (seen.add(word)) out += Candidate(word, CandidateKind.WORD)
         }
 
@@ -721,6 +756,14 @@ object Candidates {
             )
             if (tails.isNotEmpty()) {
                 out = promoteContext(tails, out)
+            } else if (session.pending.size == 1) {
+                val syl = session.pending[0].syllable
+                if (syl != null && engine.charPreference?.lookup(syl).isNullOrEmpty()) {
+                    val bigramChar = Context.bigramBoundaryChar(dictionary, contextText, syl)
+                    if (bigramChar != null) {
+                        out = promoteContext(listOf(bigramChar), out)
+                    }
+                }
             }
         }
         return out
@@ -1078,8 +1121,13 @@ class PinyinEngine(
      * 纯 unigram 打分有天然局限（分不出「会回去」和「会回去」的上下文差别），
      * 但实测集上准确率已经 ~87%。要再往上得接 n-gram / LSTM 整句模型。
      */
-    fun segmentWords(syllables: List<String>): List<String> =
-        segmentPaths(syllables, 1).firstOrNull()?.words ?: emptyList()
+    fun segmentWords(syllables: List<String>, contextPrefix: String = ""): List<String> {
+        val useBigram = !dictionary.bigrams.isEmpty()
+        val limit = if (useBigram) SENTENCE_WORDS_BEAM else 1
+        val spanCands = if (useBigram) SENTENCE_WORDS_SPAN_CANDS else 1
+        return segmentPaths(syllables, limit, perSpanLimit = spanCands, contextPrefix = contextPrefix)
+            .firstOrNull()?.words ?: emptyList()
+    }
 
     /**
      * 分词结果，**带上每个词覆盖的音节**。
@@ -1104,8 +1152,21 @@ class PinyinEngine(
      * 逐词纠错要拿这个词的音节单独去纠（见 [Candidates]），
      * 提交前缀要知道这个词覆盖了几个音节（见 [InputSession.commitPrefix]）。
      */
-    fun segmentUnitSpans(syllables: List<String>, maxWordSyllables: Int = Int.MAX_VALUE): List<SegmentUnit> {
-        val path = segmentPaths(syllables, 1, maxWordSyllables).firstOrNull() ?: return emptyList()
+    fun segmentUnitSpans(
+        syllables: List<String>,
+        maxWordSyllables: Int = Int.MAX_VALUE,
+        contextPrefix: String = "",
+    ): List<SegmentUnit> {
+        val useBigram = !dictionary.bigrams.isEmpty()
+        val limit = if (useBigram) SENTENCE_WORDS_BEAM else 1
+        val spanCands = if (useBigram) SENTENCE_WORDS_SPAN_CANDS else 1
+        val path = segmentPaths(
+            syllables,
+            limit = limit,
+            maxWordSyllables = maxWordSyllables,
+            perSpanLimit = spanCands,
+            contextPrefix = contextPrefix,
+        ).firstOrNull() ?: return emptyList()
         val out = ArrayList<SegmentUnit>()
         var idx = 0
         for (i in path.words.indices) {
@@ -1182,8 +1243,18 @@ class PinyinEngine(
     fun segmentWordSpans(
         syllables: List<String>,
         maxWordSyllables: Int = Int.MAX_VALUE,
+        contextPrefix: String = "",
     ): List<WordSpan> {
-        val path = segmentPaths(syllables, 1, maxWordSyllables).firstOrNull() ?: return emptyList()
+        val useBigram = !dictionary.bigrams.isEmpty()
+        val limit = if (useBigram) SENTENCE_WORDS_BEAM else 1
+        val spanCands = if (useBigram) SENTENCE_WORDS_SPAN_CANDS else 1
+        val path = segmentPaths(
+            syllables,
+            limit = limit,
+            maxWordSyllables = maxWordSyllables,
+            perSpanLimit = spanCands,
+            contextPrefix = contextPrefix,
+        ).firstOrNull() ?: return emptyList()
         val out = ArrayList<WordSpan>()
         var idx = 0
         for (i in path.words.indices) {
@@ -1216,13 +1287,21 @@ class PinyinEngine(
      * 长度都等于音节数，所以它们天然是**等长候选**——既能当用户的备选，
      * 也能交给重排模型排序。
      */
-    fun segmentSentences(syllables: List<String>, limit: Int = Candidates.MAX_SENTENCE_ALT): List<String> {
-        if (limit <= 0) return emptyList()
-        // 多取一些：不同的切法可能拼出同一句话（「你」+「好」与「你好」），
-        // 去重之后还得能凑够 limit 条
+    fun segmentSentences(
+        syllables: List<String>,
+        limit: Int = Candidates.MAX_SENTENCE_ALT,
+        contextPrefix: String = "",
+    ): List<String> {
+        if (limit <= 0 || syllables.isEmpty()) return emptyList()
         val out = LinkedHashSet<String>()
-        for (path in segmentPaths(syllables, limit * 3)) {
-            out.add(path.sentence)
+        // 第一条严格保持与原有最优切分完全一致
+        val best = segmentWords(syllables, contextPrefix).joinToString("")
+        if (best.isNotEmpty()) out.add(best)
+        if (out.size >= limit) return out.toList()
+        // 除了切分边界备选，每个跨度多取几个同音候选词，让端侧重排模型能选到长句里的同音词
+        for (path in segmentPaths(syllables, limit * 4, perSpanLimit = SENTENCE_ALT_SPAN_CANDS, contextPrefix = contextPrefix)) {
+            val sent = path.sentence
+            if (sent.length == syllables.size) out.add(sent)
             if (out.size >= limit) break
         }
         return out.toList()
@@ -1252,9 +1331,13 @@ class PinyinEngine(
         syllables: List<String>,
         limit: Int,
         maxWordSyllables: Int = Int.MAX_VALUE,
+        perSpanLimit: Int = 1,
+        contextPrefix: String = "",
     ): List<Path> {
         val n = syllables.size
         if (n == 0 || limit <= 0) return emptyList()
+        val bigrams = dictionary.bigrams
+        val hasBigrams = !bigrams.isEmpty()
 
         // 每个位置保留 K 条最优路径
         val best = arrayOfNulls<MutableList<Path>>(n + 1)
@@ -1267,22 +1350,41 @@ class PinyinEngine(
                 if (j - i > maxWordSyllables) continue
                 val prev = best[i] ?: continue
                 val key = syllables.subList(i, j).joinToString("")
-                val cand = candidateFor(key, j - i == 1) ?: continue
-                val edge = cand.score + LONG_BONUS * (j - i - 1) - WORD_PENALTY
-                for (p in prev) {
-                    bucket.add(
-                        Path(
-                            p.score + edge,
-                            p.words + cand.text,
-                            p.counts + (j - i),
-                            p.candScores + cand.score,
+                val cands = candidatesFor(key, j - i, perSpanLimit)
+                if (cands.isEmpty()) continue
+                for (cand in cands) {
+                    val edge = cand.score + LONG_BONUS * (j - i - 1) - WORD_PENALTY
+                    for (p in prev) {
+                        val bigramBoost = if (hasBigrams) {
+                            val prevText = if (i == 0) contextPrefix else p.sentence
+                            bigrams.collocationBoost(prevText, cand.text, isEnd = (j == n)).roundToInt()
+                        } else {
+                            0
+                        }
+                        bucket.add(
+                            Path(
+                                p.score + edge + bigramBoost,
+                                p.words + cand.text,
+                                p.counts + (j - i),
+                                p.candScores + cand.score,
+                            )
                         )
-                    )
+                    }
                 }
             }
             if (bucket.isEmpty()) continue
             bucket.sortByDescending { it.score }
-            best[j] = bucket.take(limit).toMutableList()
+            best[j] = if (perSpanLimit > 1) {
+                val topScore = bucket[0].score
+                val dedup = LinkedHashMap<String, Path>(bucket.size)
+                for (p in bucket) {
+                    if (topScore - p.score > MAX_ALT_SCORE_DROP) break
+                    dedup.putIfAbsent(p.sentence, p)
+                }
+                dedup.values.take(limit).toMutableList()
+            } else {
+                bucket.take(limit).toMutableList()
+            }
         }
         return best[n] ?: emptyList()
     }
@@ -1291,9 +1393,30 @@ class PinyinEngine(
     fun sentence(syllables: List<String>): String =
         segmentWords(syllables).joinToString("")
 
-    private fun candidateFor(key: String, single: Boolean): WordCand? {
-        dictionary.phrases.top(key)?.let { return it }
-        if (single) {
+    private fun candidatesFor(key: String, syllableCount: Int, maxCands: Int): List<WordCand> {
+        if (maxCands <= 1) return listOfNotNull(candidateFor(key, syllableCount))
+        val phrases = dictionary.phrases.candidates(key)
+            .filter { it.text.length == syllableCount }
+            .take(maxCands)
+        if (phrases.isNotEmpty()) return phrases
+        if (syllableCount == 1) {
+            return dictionary.charCandidates(key)
+                .take(maxCands)
+                .map { WordCand(it.text, it.score - CHAR_FALLBACK_PENALTY) }
+        }
+        return emptyList()
+    }
+
+    private fun candidateFor(key: String, syllableCount: Int): WordCand? {
+        val top = dictionary.phrases.top(key)
+        if (top != null) {
+            if (top.text.length == syllableCount) return top
+            // 词库按连写建索引，单音节可能撞上双字词（如 jie -> 饥饿、xian -> 西安），
+            // 必须保证字数等于音节数，否则会把整句长度撑乱并挤掉整句候选。
+            val exactLen = dictionary.phrases.candidates(key).firstOrNull { it.text.length == syllableCount }
+            if (exactLen != null) return exactLen
+        }
+        if (syllableCount == 1) {
             val c = dictionary.charCandidates(key).firstOrNull() ?: return null
             return WordCand(c.text, c.score - CHAR_FALLBACK_PENALTY)
         }
@@ -1303,6 +1426,18 @@ class PinyinEngine(
     companion object {
         /** 长词每多覆盖一个音节额外加分，鼓励组成词而不是逐字切。 */
         const val LONG_BONUS = 10
+
+        /** 启用本地 n-gram 时句解码每个位置保留的束宽度。 */
+        private const val SENTENCE_WORDS_BEAM = 8
+
+        /** 启用本地 n-gram 时句解码每个词位考虑的同音词上限。 */
+        private const val SENTENCE_WORDS_SPAN_CANDS = 4
+
+        /** 备选整句生成时每个词位最多取几个同音候选（供端侧重排模型挑选）。 */
+        private const val SENTENCE_ALT_SPAN_CANDS = 4
+
+        /** 备选整句与最优 DP 分数差超过此阈值时不再保留，防止把长成语/诗句拆成无关碎片。 */
+        private const val MAX_ALT_SCORE_DROP = 75
 
         /**
          * **分组切分**时，一个词最多几个音节。
@@ -1870,9 +2005,25 @@ class InputSession(private val engine: PinyinEngine) {
     fun backspace(): Boolean {
         when (stage) {
             InputStage.SYLLABLE -> {
-                pending.removeLastOrNull()
+                val removed = pending.removeLastOrNull()
                 if (insertAt > pending.size) insertAt = pending.size
-                stage = InputStage.FINAL
+                // commitPrefix / deleteBeforeCaret 等路径会把 firstKey 清空。
+                // 若此时无条件进入 FINAL，keyboard 会因为 finals 为空而全灰按不动。
+                if (firstKey == null || finals.isEmpty()) {
+                    val initKey = removed?.initialKey
+                    val resolved = if (initKey != null) engine.resolveFinals(initKey) else emptyMap()
+                    if (initKey != null && resolved.isNotEmpty()) {
+                        firstKey = initKey
+                        finals = resolved
+                        stage = InputStage.FINAL
+                    } else {
+                        firstKey = null
+                        finals = emptyMap()
+                        stage = InputStage.INITIAL
+                    }
+                } else {
+                    stage = InputStage.FINAL
+                }
                 caret = insertionOffset()
                 return true
             }

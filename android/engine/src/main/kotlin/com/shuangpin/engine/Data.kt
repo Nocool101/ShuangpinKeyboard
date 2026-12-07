@@ -370,6 +370,7 @@ class PhraseStore private constructor(
 class Dictionary(
     val chars: Map<String, List<WordCand>>,
     val phrases: PhraseStore,
+    val bigrams: BigramStore = BigramStore.EMPTY,
 ) {
     fun charCandidates(syllable: String): List<WordCand> = chars[syllable] ?: emptyList()
 
@@ -531,7 +532,7 @@ class DataLoader(private val base: String = "/ime") {
         return ImeData(
             schemes = schemes,
             table = table,
-            dictionary = Dictionary(emptyMap(), PhraseStore.EMPTY),
+            dictionary = Dictionary(emptyMap(), PhraseStore.EMPTY, BigramStore.EMPTY),
             checkCases = checkCases,
         )
     }
@@ -562,7 +563,11 @@ class DataLoader(private val base: String = "/ime") {
             PhraseStore.fromText(s.readBytes().toString(StandardCharsets.UTF_8))
         }
 
-        return Dictionary(chars, phrases)
+        val bigrams = DataLoader::class.java.getResourceAsStream("$base/bigrams.bin")?.use { s ->
+            BigramStore.fromBytes(s.readBytes())
+        } ?: BigramStore.EMPTY
+
+        return Dictionary(chars, phrases, bigrams)
     }
 
     /** 全部数据一次加载（测试用）。 */

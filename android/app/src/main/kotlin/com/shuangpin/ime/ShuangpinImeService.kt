@@ -9,6 +9,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.util.Log
@@ -16,6 +18,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
@@ -32,6 +35,8 @@ import com.shuangpin.engine.CursorMove
 import com.shuangpin.engine.DataLoader
 import com.shuangpin.engine.FileCharPreference
 import com.shuangpin.engine.FileUserDict
+import com.shuangpin.engine.InitialInputMode
+import com.shuangpin.engine.InputFieldMode
 import com.shuangpin.engine.StrokeData
 import com.shuangpin.engine.StrokeTable
 import com.shuangpin.engine.InputSession
@@ -111,6 +116,10 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 卡片底部的拖动条（只横屏显示）。 */
     private var dragHandle: View? = null
+    private var dragHandleBar: View? = null
+
+    /** 当前配色（跟随系统深色模式）。 */
+    private var palette: ImePalette = ImeTheme.LIGHT
 
     /**
      * 高度撑杆：横屏时把输入视图撑到**整屏高**。
@@ -507,6 +516,7 @@ class ShuangpinImeService : InputMethodService() {
     private val chipHolders = mutableListOf<ChipHolder>()
 
     private var editorAction: Int = EditorInfo.IME_ACTION_NONE
+    private var currentInputType: Int = 0
     private var isPasswordField: Boolean = false
 
     /**
@@ -847,11 +857,44 @@ class ShuangpinImeService : InputMethodService() {
      */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyTheme()
         if (keyboardHost != null) {
             // 留白、键盘高度、宽度都换到另一套
             rootContainer?.setPadding(0, 0, 0, dp(navBarSlackDp()).toInt())
             applyKeyLayout()
             applyKeyboardHeight()
+        }
+    }
+
+    /** 刷新浅色 / 深色主题配色（跟随系统夜间模式）。 */
+    private fun applyTheme() {
+        val next = ImeTheme.palette(this)
+        val changed = next != palette
+        palette = next
+        keyboard?.palette = next
+        panel?.palette = next
+        settingsPanel?.palette = next
+        candidateArrow?.setTextColor(next.sub)
+        settingsButton?.setTextColor(next.sub)
+        caretIndicator?.setTextColor(next.caretText)
+        caretIndicator?.setBackgroundColor(next.caretBg)
+        dragHandleBar?.background = GradientDrawable().apply {
+            cornerRadius = dp(2f)
+            setColor(next.handleBar)
+        }
+        if (landscape) {
+            floatingCard?.background = GradientDrawable().apply {
+                cornerRadius = dp(14f)
+                setColor(next.bg)
+            }
+            window?.window?.let { applyWindowTransparency(it, true) }
+        } else {
+            rootContainer?.setBackgroundColor(next.bg)
+            window?.window?.let { applyWindowTransparency(it, false) }
+        }
+        if (changed) {
+            lastCandidateSig = null
+            renderCandidates()
         }
     }
 
@@ -913,8 +956,9 @@ class ShuangpinImeService : InputMethodService() {
         // 键盘高度是用户可调的（最小 0.7 倍），只盖键盘的话，
         // 键盘一小，面板就放不下了——滑杆和「完成」按钮会被屏幕底边切掉。
         // 连候选区一起盖，面板始终有足够的高度。
+        palette = ImeTheme.palette(this)
         val root = FrameLayout(this).apply {
-            setBackgroundColor(0xFFE9EBF0.toInt())
+            setBackgroundColor(palette.bg)
             // 底部留白：给系统导航条（地球切换键那一行）腾位置。
             // 系统是按「输入视图的测量高度」决定输入法窗口高度的，
             // 而导航条是画在窗口底部、盖在内容之上的——
@@ -953,7 +997,7 @@ class ShuangpinImeService : InputMethodService() {
         }
         val indicator = TextView(this).apply {
             textSize = 12f
-            setTextColor(0xFF6B7280.toInt())
+            setTextColor(palette.sub)
             gravity = android.view.Gravity.CENTER
             setPadding(dp(2f).toInt(), 0, dp(4f).toInt(), 0)
             // **这里原来是页码（1/31），现在是辅码键**（用户要求）。
@@ -971,12 +1015,12 @@ class ShuangpinImeService : InputMethodService() {
         // 光标位置得由输入法自己画出来，用户才知道那一滑挪到哪儿了。
         val caretView = TextView(this).apply {
             textSize = 15f
-            setTextColor(0xFF171B23.toInt())
+            setTextColor(palette.caretText)
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8f).toInt(), 0, dp(8f).toInt(), 0)
             // 淡蓝底：一眼看出「这是输入法自己画的光标位置」，
             // 跟候选（白底）区分开，免得跟宿主输入框里那个光标搞混。
-            setBackgroundColor(0xFFE8F0FE.toInt())
+            setBackgroundColor(palette.caretBg)
             visibility = View.GONE
         }
         caretIndicator = caretView
@@ -1012,7 +1056,7 @@ class ShuangpinImeService : InputMethodService() {
         val arrow = TextView(this).apply {
             text = "⌄"
             textSize = 20f
-            setTextColor(0xFF5B6472.toInt())
+            setTextColor(palette.sub)
             gravity = android.view.Gravity.CENTER
             setOnClickListener { onCandidateArrow() }
             contentDescription = "收起键盘 / 选字"
@@ -1051,7 +1095,7 @@ class ShuangpinImeService : InputMethodService() {
             text = "⚙"
             textSize = 20f
             gravity = Gravity.CENTER
-            setTextColor(0xFF5B6472.toInt())
+            setTextColor(palette.sub)
             contentDescription = "键盘设置"
             setOnClickListener { toggleKeyboardSettings() }
         }
@@ -1319,14 +1363,16 @@ class ShuangpinImeService : InputMethodService() {
         val card = FrameLayout(this)
         val handle = FrameLayout(this).apply { visibility = View.GONE }
         dragHandle = handle
+        val handleBar = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(2f)
+                setColor(palette.handleBar)
+            }
+            isClickable = false
+        }
+        dragHandleBar = handleBar
         handle.addView(
-            View(this).apply {
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(2f)
-                    setColor(0xFF9AA3B2.toInt())
-                }
-                isClickable = false
-            },
+            handleBar,
             FrameLayout.LayoutParams(dp(40f).toInt(), dp(3f).toInt(), Gravity.CENTER).also {
                 it.bottomMargin = dp(2f).toInt()
             },
@@ -1389,8 +1435,41 @@ class ShuangpinImeService : InputMethodService() {
      * 窗口 = 候选栏 + 键盘 + 底部留白，键盘那一块变了，另外两块不变。
      * 不跟着变的话，键盘要么被挤出屏幕底下，要么上面空出一截。
      */
+    /** 横屏使用可拖动的悬浮卡片，绝不进入全屏白底提取模式，确保随时看到宿主已上屏文字。 */
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onConfigureWindow(win: Window, isFullscreen: Boolean, isCandidatesOnly: Boolean) {
+        super.onConfigureWindow(win, isFullscreen, isCandidatesOnly)
+        applyWindowTransparency(win, landscape)
+        if (landscape) {
+            val lp = win.attributes
+            val want = resources.displayMetrics.heightPixels
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT
+            lp.height = want
+            windowHeightPx = want
+            win.attributes = lp
+        }
+    }
+
+    private fun applyWindowTransparency(win: Window, isLandscape: Boolean) {
+        if (isLandscape) {
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            win.decorView.setBackgroundColor(Color.TRANSPARENT)
+            win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            val lp = win.attributes
+            if (lp.dimAmount != 0f) {
+                lp.dimAmount = 0f
+                win.attributes = lp
+            }
+        } else {
+            win.setBackgroundDrawable(ColorDrawable(palette.bg))
+            win.decorView.setBackgroundColor(Color.TRANSPARENT)
+        }
+    }
+
     private fun applyWindowHeight() {
         val win = window?.window ?: return
+        applyWindowTransparency(win, landscape)
         // **横屏悬浮键盘**：窗口要占满全屏，卡片才能在屏幕内任意拖动
         // （窗口只到屏幕底部的话，键盘就挪不到上半屏）。
         // 竖屏还是「候选栏 + 键盘 + 底部留白」贴着底。
@@ -1421,18 +1500,24 @@ class ShuangpinImeService : InputMethodService() {
         val decor = window?.window?.decorView
         val w = decor?.width?.coerceAtLeast(1) ?: 1
         val h = decor?.height?.coerceAtLeast(1) ?: 1
-        // 横屏悬浮：只有**卡片**那一块可触摸，卡片外面的透明区域
-        // 让给宿主应用——不然窗口占了全屏，用户拖开键盘后
-        // 点到空白处什么反应都没有。
-        val card = floatingCard
-        if (landscape && card != null && card.width > 0 && card.height > 0) {
-            val loc = IntArray(2)
-            card.getLocationInWindow(loc)
+        // 横屏悬浮：窗口虽撑满全屏以供卡片拖动，但 contentTopInsets / visibleTopInsets
+        // 必须设为 h（等价底部占位 0 px），否则 adjustResize 宿主（如系统笔记）会被压成 0 高度
+        // 或整屏空白遮住已上屏文字；同时仅卡片矩形接收触摸。
+        if (landscape) {
+            outInsets.contentTopInsets = h
+            outInsets.visibleTopInsets = h
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-            outInsets.touchableRegion.set(
-                loc[0], loc[1],
-                loc[0] + card.width, loc[1] + card.height,
-            )
+            val card = floatingCard
+            if (card != null && card.width > 0 && card.height > 0) {
+                val loc = IntArray(2)
+                card.getLocationInWindow(loc)
+                outInsets.touchableRegion.set(
+                    loc[0], loc[1],
+                    loc[0] + card.width, loc[1] + card.height,
+                )
+            } else {
+                outInsets.touchableRegion.setEmpty()
+            }
             return
         }
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
@@ -1485,15 +1570,14 @@ class ShuangpinImeService : InputMethodService() {
                 )
             }
             handle.visibility = View.VISIBLE
-            if (card.background == null) {
-                card.background = GradientDrawable().apply {
-                    cornerRadius = dp(14f)
-                    setColor(0xFFE9EBF0.toInt())
-                }
-                card.elevation = dp(12f)
+            card.background = GradientDrawable().apply {
+                cornerRadius = dp(14f)
+                setColor(palette.bg)
             }
+            card.elevation = dp(12f)
             root.setPadding(0, 0, 0, 0)
-            root.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            root.setBackgroundColor(Color.TRANSPARENT)
+            window?.window?.let { applyWindowTransparency(it, true) }
             val maxX = (areaW - cardW).coerceAtLeast(0)
             val maxY = (areaH - cardH -
                 dp(LANDSCAPE_NAV_BAR_SLACK_DP).toInt()).coerceAtLeast(0)
@@ -1516,7 +1600,7 @@ class ShuangpinImeService : InputMethodService() {
                 card.elevation = 0f
             }
             root.setPadding(0, 0, 0, dp(navBarSlackDp()).toInt())
-            root.setBackgroundColor(0xFFE9EBF0.toInt())
+            root.setBackgroundColor(palette.bg)
         }
     }
 
@@ -1619,8 +1703,8 @@ class ShuangpinImeService : InputMethodService() {
         resetLexeme()
 
         val inputType = info?.inputType ?: 0
-        isPasswordField = (inputType and InputType.TYPE_MASK_VARIATION) ==
-            InputType.TYPE_TEXT_VARIATION_PASSWORD
+        currentInputType = inputType
+        isPasswordField = InputFieldMode.isPassword(inputType)
 
         // 读剪贴板（密码框里不给，见下）
         //
@@ -1676,6 +1760,7 @@ class ShuangpinImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        applyTheme()
         // 键盘高度按**当前方向**重新套一次——横屏、竖屏是两套尺寸，
         // 宿主换了方向再弹键盘时不能还用上一次那一套。
         applyKeyboardHeight()
@@ -1701,10 +1786,17 @@ class ShuangpinImeService : InputMethodService() {
         // 必须重新点一次「123」才能接着输入（用户反馈）。
         //
         // 所以：**只在不是重启的时候复位模式**。
-        if (!restarting && currentMode != ShuangpinKeyboardView.Mode.CHINESE) {
-            currentMode = ShuangpinKeyboardView.Mode.CHINESE
-            keyboard?.mode = ShuangpinKeyboardView.Mode.CHINESE
-            // rawMode 是从 currentMode 派生的，不用单独改
+        if (!restarting) {
+            val targetMode = when (InputFieldMode.resolve(info?.inputType ?: currentInputType)) {
+                InitialInputMode.NUMBER -> ShuangpinKeyboardView.Mode.NUMBER
+                InitialInputMode.ENGLISH -> ShuangpinKeyboardView.Mode.ENGLISH
+                InitialInputMode.CHINESE -> ShuangpinKeyboardView.Mode.CHINESE
+            }
+            keyboard?.shiftState = ShuangpinKeyboardView.ShiftState.LOWER
+            if (currentMode != targetMode) {
+                currentMode = targetMode
+                keyboard?.mode = targetMode
+            }
         }
         // 动作键的文案跟着宿主走（发送 / 换行 / 前往 / 完成）
         keyboard?.actionLabel = ActionKey.label(actionKind)
@@ -1722,6 +1814,7 @@ class ShuangpinImeService : InputMethodService() {
      */
     private fun applySoftInputMode() {
         val win = window?.window ?: return
+        applyWindowTransparency(win, landscape)
         val lp = win.attributes
         // 横屏是**悬浮键盘**：宿主不该为它缩小窗口（一缩，悬浮就没意义了）。
         // 竖屏仍然要 resize：地址栏在底部的浏览器不缩的话，输入框会被盖住。
@@ -1810,36 +1903,35 @@ class ShuangpinImeService : InputMethodService() {
      * 对不上说明这个宿主的口径不一样，别拿猜的位置去 `setSelection`
      * （那会把光标甩到别处，用户反馈「光标乱跳」）。
      */
-    private fun restoreCaret(ic: android.view.inputmethod.InputConnection, text: String) {
+    private fun restoreCaret(
+        ic: android.view.inputmethod.InputConnection,
+        text: String,
+        forceEnd: Boolean = false,
+    ) {
         val caret = session.caret
         if (text.isEmpty()) return
-        // 在末尾不用管（宿主放的就是那儿）
-        if (caret >= text.length) return
-        val before = ic.getTextBeforeCursor(CURSOR_QUERY_CHARS, 0)?.toString() ?: return
-        val after = ic.getTextAfterCursor(CURSOR_QUERY_CHARS, 0)?.toString() ?: ""
-        val start = when {
-            before.endsWith(text) -> {
-                // 光标前面那段 = 已上屏文字 + 整个预编辑区 → 起点就是它扣掉预编辑区
-                (before.length - text.length).coerceAtLeast(0)
-            }
-            else -> {
-                // ⚠ **光标落在预编辑区中间**时，「光标前面那段」只是预编辑区的前半截，
-                // `before.endsWith(text)` 会对不上（宿主的光标把预编辑区切开了）。
-                //
-                // 这时用「全文长度 − 预编辑区长度」算起点：
-                // before + after = 宿主文本全文，预编辑区在它**末尾**，
-                // 所以起点 = 全文字数 − 预编辑区字数。
-                val whole = before.length + after.length
-                if (whole >= text.length) {
-                    whole - text.length
-                } else {
-                    // 这个宿主不认 setComposingText 的光标参数（光标没落在预编辑区末尾），
-                    // 问它要预编辑区真正的起点
-                    hostComposingStart(text) ?: return
+        // 默认只由 setComposingText(..., 1) 放置末尾光标；但在长按滑动主动把光标移回末尾时，
+        // 必须显式 setSelection，否则宿主光标会停留在倒数第一个字符前（例如在 o 前滑不到 o 后）。
+        if (!forceEnd && caret >= text.length) return
+        val extractedStart = hostComposingStart(text)
+        val start = if (extractedStart != null) {
+            extractedStart
+        } else {
+            val before = ic.getTextBeforeCursor(CURSOR_QUERY_CHARS, 0)?.toString() ?: return
+            val after = ic.getTextAfterCursor(CURSOR_QUERY_CHARS, 0)?.toString() ?: ""
+            when {
+                before.endsWith(text) -> (before.length - text.length).coerceAtLeast(0)
+                else -> {
+                    val whole = before.length + after.length
+                    if (whole >= text.length) {
+                        whole - text.length
+                    } else {
+                        return
+                    }
                 }
             }
         }
-        val pos = (start + caret).coerceAtLeast(0)
+        val pos = (start + caret.coerceIn(0, text.length)).coerceAtLeast(0)
         ic.setSelection(pos, pos)
     }
 
@@ -2167,6 +2259,15 @@ class ShuangpinImeService : InputMethodService() {
             }
         }
         if (!inserted) {
+            val sentIdx = others.indexOfFirst { it.kind == CandidateKind.SENTENCE }
+            if (sentIdx >= 0) {
+                val out = ArrayList<Candidate>(merged.size + groups.size + others.size)
+                out.addAll(merged)
+                out.add(others[sentIdx])
+                out.addAll(groups)
+                others.forEachIndexed { idx, c -> if (idx != sentIdx) out.add(c) }
+                return protected + out
+            }
             merged.addAll(0, groups)
         }
         return protected + merged + others
@@ -2398,13 +2499,13 @@ class ShuangpinImeService : InputMethodService() {
             val tv = TextView(this).apply {
                 text = "📋 $label"
                 textSize = 16f
-                setTextColor(COLOR_CLIPBOARD_TEXT)
+                setTextColor(palette.clipText)
                 setPadding(dp(12f).toInt(), dp(4f).toInt(), dp(12f).toInt(), dp(4f).toInt())
-                setBackgroundColor(COLOR_CLIPBOARD_BG)
+                setBackgroundColor(palette.clipBg)
                 setOnClickListener { commitChip(item) }
             }
             candidateBar?.addView(tv)
-            chipHolders += ChipHolder(item, tv, listOf(tv), emptyList(), COLOR_CLIPBOARD_BG, COLOR_CLIPBOARD_TEXT)
+            chipHolders += ChipHolder(item, tv, listOf(tv), emptyList(), palette.clipBg, palette.clipText)
             return
         }
 
@@ -2454,10 +2555,12 @@ class ShuangpinImeService : InputMethodService() {
         //
         // 拼音做成角标叠在上方（跟键面左上角的字母角标同一套视觉语言），
         // 候选栏高度不用变——一变键盘就上下漂，用户的肌肉记忆就废了。
+        val compactLong = syllables.size >= 8 && perChar.size == syllables.size
+        val boxPad = dp(if (compactLong) 3f else 6f).toInt()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6f).toInt() + groupGap, 0, dp(6f).toInt(), 0)
+            setPadding(boxPad + groupGap, 0, boxPad, 0)
             if (bg != 0) setBackgroundColor(bg)
             setOnClickListener { commitChip(item) }
         }
@@ -2465,7 +2568,7 @@ class ShuangpinImeService : InputMethodService() {
         if (groupStart) {
             box.addView(
                 View(this).apply {
-                    setBackgroundColor(0xFFC8CDD8.toInt())
+                    setBackgroundColor(palette.divider)
                     layoutParams = LinearLayout.LayoutParams(
                         dp(1f).toInt(),
                         dp(18f).toInt(),
@@ -2489,13 +2592,14 @@ class ShuangpinImeService : InputMethodService() {
             }
             val pinyinView = TextView(this).apply {
                 text = syl
-                textSize = 10f
-                setTextColor(COLOR_PINYIN_BADGE)
+                textSize = if (compactLong) 8.5f else 10f
+                setTextColor(palette.pinyinBadge)
                 // 挪拼音光标的时候收起来：拼音角标压着候选字，看不清
                 visibility = if (pinyinCaretMode) View.GONE else View.VISIBLE
                 // 点拼音 = 只改这一个字。角标小，触摸区要留够，
                 // 不然用户点不准（真机上点一次就上屏了）。
-                setPadding(dp(3f).toInt(), dp(1f).toInt(), dp(3f).toInt(), dp(1f).toInt())
+                val hPad = dp(if (compactLong) 1f else 3f).toInt()
+                setPadding(hPad, dp(1f).toInt(), hPad, dp(1f).toInt())
                 setOnClickListener {
                     if (isCharItem) {
                         // 单字候选：打开**它那个音节**的选字面板，
@@ -2517,7 +2621,11 @@ class ShuangpinImeService : InputMethodService() {
             )
             val charView = TextView(this).apply {
                 text = item.text[i].toString()
-                textSize = size
+                textSize = when {
+                    syllables.size >= 11 && perChar.size == syllables.size -> 15f
+                    compactLong -> 17f
+                    else -> size
+                }
                 setTextColor(color)
                 gravity = Gravity.CENTER
                 setOnClickListener {
@@ -2553,24 +2661,24 @@ class ShuangpinImeService : InputMethodService() {
     /** 候选文字的颜色。 */
     private fun chipTextColor(item: Candidate, isFirst: Boolean): Int = when {
         // 剪贴板：青色——它不是候选，是个「刚复制的东西」
-        item.kind == CandidateKind.CLIPBOARD -> COLOR_CLIPBOARD_TEXT
+        item.kind == CandidateKind.CLIPBOARD -> palette.clipText
         // 第一候选就是「确认键会上屏的那个」，用主候选的样式
-        isFirst -> 0xFFA8620A.toInt()
+        isFirst -> palette.firstText
         // 用户自学习词：橙色——「这是你自己打过的」
-        item.kind == CandidateKind.USER -> 0xFFB4541A.toInt()
-        item.kind == CandidateKind.SENTENCE_ALT -> 0xFF3F4757.toInt()
-        item.kind == CandidateKind.EXTENSION -> 0xFF5B6472.toInt()
+        item.kind == CandidateKind.USER -> palette.userText
+        item.kind == CandidateKind.SENTENCE_ALT -> palette.sentenceAltText
+        item.kind == CandidateKind.EXTENSION -> palette.extText
         // 下一词建议：蓝色，和本地候选区分开
-        item.kind == CandidateKind.NEXT_WORD -> 0xFF2F6DF6.toInt()
+        item.kind == CandidateKind.NEXT_WORD -> palette.nextWordText
         // 智能标点：也是蓝色——它跟下一词同属「联想区」
-        item.kind == CandidateKind.PUNCT -> 0xFF2F6DF6.toInt()
+        item.kind == CandidateKind.PUNCT -> palette.nextWordText
         // 自动纠错（本地拼音容错）：深绿——「这条是帮你改过的」
-        item.kind == CandidateKind.CORRECTION -> 0xFF0F7B4A.toInt()
+        item.kind == CandidateKind.CORRECTION -> palette.corrText
         // 云端整句纠错：紫红——「这是大模型改的整句」
-        item.kind == CandidateKind.CORRECTION_TEXT -> 0xFF8E44AD.toInt()
+        item.kind == CandidateKind.CORRECTION_TEXT -> palette.corrSentenceText
         // 云端按上文消歧后提上来的：深蓝，一眼能看出「这个是结合上文挑的」
-        item.promoted -> 0xFF1F5FBF.toInt()
-        else -> 0xFF171B23.toInt()
+        item.promoted -> palette.promotedText
+        else -> palette.ink
     }
 
     /**
@@ -2580,17 +2688,18 @@ class ShuangpinImeService : InputMethodService() {
      * 没有分隔线的话用户分不清这批字属于哪一组。
  */
     private fun groupLine(): Drawable = GradientDrawable().apply {
-        setColor(0xFFC8CDD8.toInt())
+        setColor(palette.divider)
         setSize(dp(1f).toInt(), dp(18f).toInt())
     }
 
     /** 候选字的底色；0 = 不要底色。 */
-    private fun chipBackground(item: Candidate, isFirst: Boolean): Int = when {        isFirst -> 0xFFFFF8E8.toInt()
-        item.kind == CandidateKind.USER -> 0xFFFDF0E3.toInt()
-        item.kind == CandidateKind.CORRECTION -> 0xFFE4F4EA.toInt()
-        item.kind == CandidateKind.CORRECTION_TEXT -> 0xFFF3E8F8.toInt()
-        item.kind == CandidateKind.PUNCT -> 0xFFEDF3FE.toInt()
-        item.promoted -> 0xFFEDF3FE.toInt()
+    private fun chipBackground(item: Candidate, isFirst: Boolean): Int = when {
+        isFirst -> palette.firstBg
+        item.kind == CandidateKind.USER -> palette.userBg
+        item.kind == CandidateKind.CORRECTION -> palette.corrBg
+        item.kind == CandidateKind.CORRECTION_TEXT -> palette.corrSentenceBg
+        item.kind == CandidateKind.PUNCT -> palette.punctBg
+        item.promoted -> palette.promotedBg
         else -> 0
     }
 
@@ -2771,7 +2880,7 @@ class ShuangpinImeService : InputMethodService() {
             }
             h.texts.forEach { it.setTextColor(if (on) COLOR_SELECTED_TEXT else h.baseTextColor) }
             // 拼音角标也跟着换色——灰字压在蓝底上看不清
-            h.pinyins.forEach { it.setTextColor(if (on) COLOR_SELECTED_PINYIN else COLOR_PINYIN_BADGE) }
+            h.pinyins.forEach { it.setTextColor(if (on) palette.selectedPinyin else palette.pinyinBadge) }
         }
     }
 
@@ -2840,7 +2949,7 @@ class ShuangpinImeService : InputMethodService() {
         // 宿主的光标尽力摆一下；摆不动也不要紧——
         // **输入法自己会把光标位置画出来**（见 [caretIndicator]）。
         lastCaretSetAt = SystemClock.uptimeMillis()
-        currentInputConnection?.let { restoreCaret(it, text) }
+        currentInputConnection?.let { restoreCaret(it, text, forceEnd = true) }
         updateCaretIndicator()
         renderCandidates()
         keyboard?.syncSession()
@@ -3217,7 +3326,7 @@ class ShuangpinImeService : InputMethodService() {
             TextView(this).apply {
                 text = "改「${curChar ?: syllable}」（$syllable）→"
                 textSize = 12f
-                setTextColor(0xFF6B7280.toInt())
+                setTextColor(palette.sub)
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(8f).toInt(), 0, dp(8f).toInt(), 0)
                 setOnClickListener {
@@ -3234,7 +3343,7 @@ class ShuangpinImeService : InputMethodService() {
                 TextView(this).apply {
                     text = s
                     textSize = 20f
-                    setTextColor(0xFF171B23.toInt())
+                    setTextColor(palette.ink)
                     gravity = Gravity.CENTER
                     setPadding(dp(12f).toInt(), dp(4f).toInt(), dp(12f).toInt(), dp(4f).toInt())
                     setOnClickListener {
@@ -3281,7 +3390,7 @@ class ShuangpinImeService : InputMethodService() {
             else -> "辅码"
         }
         indicator.setTextColor(
-            if (strokeMode) 0xFF2F6DF6.toInt() else 0xFF6B7280.toInt()
+            if (strokeMode) palette.accent else palette.sub
         )
     }
 
@@ -3533,9 +3642,9 @@ class ShuangpinImeService : InputMethodService() {
                     setPadding(dp(3f).toInt(), dp(1f).toInt(), dp(3f).toInt(), dp(1f).toInt())
                     if (i == highlight) {
                         setTextColor(android.graphics.Color.WHITE)
-                        setBackgroundColor(0xFF2F6DF6.toInt())
+                        setBackgroundColor(palette.accent)
                     } else {
-                        setTextColor(0xFF171B23.toInt())
+                        setTextColor(palette.ink)
                     }
                 },
             )
@@ -3551,8 +3660,8 @@ class ShuangpinImeService : InputMethodService() {
             gravity = Gravity.CENTER
             includeFontPadding = false
             setPadding(dp(12f).toInt(), dp(3f).toInt(), dp(12f).toInt(), dp(3f).toInt())
-            setTextColor(0xFF171B23.toInt())
-            setBackgroundColor(0xFFF3F5F9.toInt())
+            setTextColor(palette.ink)
+            setBackgroundColor(palette.strokeCharBg)
             setOnClickListener { pickStrokeChar(ch) }
         }
         candidateBar?.addView(tv)
@@ -3593,8 +3702,8 @@ class ShuangpinImeService : InputMethodService() {
                 tv.setBackgroundResource(R.drawable.bg_candidate_selected)
                 tv.setTextColor(COLOR_SELECTED_TEXT)
             } else {
-                tv.setBackgroundColor(0xFFF3F5F9.toInt())
-                tv.setTextColor(0xFF171B23.toInt())
+                tv.setBackgroundColor(palette.strokeCharBg)
+                tv.setTextColor(palette.ink)
             }
         }
     }
@@ -3626,7 +3735,7 @@ class ShuangpinImeService : InputMethodService() {
             this.text = text
             textSize = 14f
             gravity = Gravity.CENTER_VERTICAL
-            setTextColor(0xFF6B7280.toInt())
+            setTextColor(palette.sub)
             setPadding(dp(10f).toInt(), 0, dp(10f).toInt(), 0)
         }
         candidateBar?.addView(tv)
@@ -3920,8 +4029,8 @@ class ShuangpinImeService : InputMethodService() {
                 this.text = text
                 textSize = 15f
                 setTextColor(
-                    if (voiceState == VoiceController.State.RECORDING) 0xFFC62828.toInt()
-                    else 0xFF5B6472.toInt()
+                    if (voiceState == VoiceController.State.RECORDING) palette.voiceRecordingText
+                    else palette.sub
                 )
                 setPadding(dp(12f).toInt(), 0, dp(12f).toInt(), 0)
             }

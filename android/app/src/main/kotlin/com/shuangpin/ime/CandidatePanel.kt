@@ -66,9 +66,19 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
     /** 「单字」页的候选字（当前音节的）。 */
     var charItems: List<String> = emptyList()
 
+    var palette: ImePalette = ImeTheme.palette(context)
+        set(value) {
+            if (field != value) {
+                field = value
+                applyPalette()
+            }
+        }
+
     private val pinyinLabel = TextView(context)
     private val allTab = TextView(context)
     private val charTab = TextView(context)
+    private val collapseBtn = TextView(context)
+    private val footerBackBtn = TextView(context)
     private val segmentBox = LinearLayout(context)
     private val itemBox = LinearLayout(context)
     private val itemScroll = ScrollView(context)
@@ -78,7 +88,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
 
     init {
         orientation = VERTICAL
-        setBackgroundColor(COL_BG)
+        setBackgroundColor(palette.panelBg)
 
         // ---------------- 顶栏：拼音 + [全部][单字] + ▲ ----------------
         val header = LinearLayout(context).apply {
@@ -88,7 +98,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
         }
         pinyinLabel.apply {
             textSize = 14f
-            setTextColor(COL_MUTED)
+            setTextColor(palette.muted)
             // 拼音列表要**看得全**。
             //
             // 以前是「单行 + 省略号」：拼音一长就被截掉（用户反馈
@@ -108,7 +118,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
         allTab.apply {
             text = "全部"
             textSize = 13f
-            setTextColor(COL_SUB)
+            setTextColor(palette.sub)
             gravity = Gravity.CENTER
             setPadding(dp(12f).toInt(), dp(4f).toInt(), dp(12f).toInt(), dp(4f).toInt())
             setOnClickListener {
@@ -119,7 +129,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
         charTab.apply {
             text = "单字"
             textSize = 13f
-            setTextColor(COL_SUB)
+            setTextColor(palette.sub)
             gravity = Gravity.CENTER
             setPadding(dp(12f).toInt(), dp(4f).toInt(), dp(12f).toInt(), dp(4f).toInt())
             setOnClickListener {
@@ -127,10 +137,10 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
                 render()
             }
         }
-        val collapse = TextView(context).apply {
+        val collapse = collapseBtn.apply {
             text = "▲"
             textSize = 16f
-            setTextColor(COL_SUB)
+            setTextColor(palette.sub)
             gravity = Gravity.CENTER
             setPadding(dp(10f).toInt(), 0, dp(10f).toInt(), 0)
             setOnClickListener { listener?.onCollapse() }
@@ -148,7 +158,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
         }
         segmentBox.apply {
             orientation = VERTICAL
-            setBackgroundColor(COL_SEG_BG)
+            setBackgroundColor(palette.panelSegBg)
         }
         // 音节多的时候这一列要能**滚**。
         //
@@ -204,18 +214,29 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
         }
         footer.addView(
-            TextView(context).apply {
+            footerBackBtn.apply {
                 text = "⌫"
                 textSize = 20f
-                setTextColor(COL_SUB)
+                setTextColor(palette.sub)
                 gravity = Gravity.CENTER
-                setBackgroundColor(COL_SEG_BG)
+                setBackgroundColor(palette.panelSegBg)
                 setOnClickListener { listener?.onBack() }
                 contentDescription = "退回上一个音节"
             },
             LayoutParams(dp(48f).toInt(), LayoutParams.MATCH_PARENT),
         )
         addView(footer, LayoutParams(LayoutParams.MATCH_PARENT, dp(36f).toInt()))
+    }
+
+    private fun applyPalette() {
+        setBackgroundColor(palette.panelBg)
+        pinyinLabel.setTextColor(palette.muted)
+        collapseBtn.setTextColor(palette.sub)
+        segmentBox.setBackgroundColor(palette.panelSegBg)
+        footerBackBtn.setTextColor(palette.sub)
+        footerBackBtn.setBackgroundColor(palette.panelSegBg)
+        lastItemsSig = null
+        render()
     }
 
     /** 重新画一遍（数据变了就调它）。 */
@@ -247,8 +268,8 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
             if (c != null) segments.getOrNull(i).orEmpty() + "→" + c else segments.getOrNull(i).orEmpty()
         }.joinToString(" ")
         pinyinLabel.text = if (chosen.isBlank()) "" else chosen
-        allTab.setTextColor(if (charMode) COL_SUB else COL_ACCENT)
-        charTab.setTextColor(if (charMode) COL_ACCENT else COL_SUB)
+        allTab.setTextColor(if (charMode) palette.sub else palette.accent)
+        charTab.setTextColor(if (charMode) palette.accent else palette.sub)
     }
 
     private fun renderSegments() {
@@ -259,7 +280,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
                 text = if (pickedChar != null) "$seg\n$pickedChar" else seg
                 textSize = 14f
                 gravity = Gravity.CENTER
-                setTextColor(if (i == segmentIndex) COL_ACCENT else COL_SUB)
+                setTextColor(if (i == segmentIndex) palette.accent else palette.sub)
                 setPadding(0, dp(6f).toInt(), 0, dp(6f).toInt())
                 // 音节按内容高度排（不按权重瓜分高度）——
                 // 音节一多，每格只剩十几 dp，文字就显示不全了。
@@ -321,7 +342,7 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
                     TextView(context).apply {
                         this.text = text
                         textSize = if (charMode) 20f else 18f
-                        setTextColor(COL_INK)
+                        setTextColor(palette.ink)
                         gravity = Gravity.CENTER
                         setPadding(dp(10f).toInt(), dp(8f).toInt(), dp(10f).toInt(), dp(8f).toInt())
                         setOnClickListener { action() }
@@ -339,20 +360,13 @@ class CandidatePanel(context: Context) : LinearLayout(context) {
     private fun hintView(text: String) = TextView(context).apply {
         this.text = text
         textSize = 14f
-        setTextColor(COL_MUTED)
+        setTextColor(palette.muted)
         setPadding(dp(12f).toInt(), dp(10f).toInt(), dp(12f).toInt(), dp(10f).toInt())
     }
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
     private companion object {
-        const val COL_BG = 0xFFE9EBF0.toInt()
-        const val COL_SEG_BG = 0xFFE1E4EA.toInt()
-        const val COL_INK = 0xFF171B23.toInt()
-        const val COL_SUB = 0xFF5B6472.toInt()
-        const val COL_MUTED = 0xFF98A1B0.toInt()
-        const val COL_ACCENT = 0xFF2F6DF6.toInt()
-
         /** 超过这么多字才提示「可以往上滑」（一屏大约放得下 9 个）。 */
         const val HINT_THRESHOLD = 12
     }

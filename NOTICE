@@ -24,7 +24,15 @@
 >
 > 若要把本项目改为闭源商用，必须先替换整个词库（不能沿用 rime-ice 的任何词条）。
 
-## 2. 端侧重排模型（Apache-2.0，可闭源商用）
+## 2. 轻量本地 n-gram 搭配数据（LGPL-3.0）
+
+| 项 | 内容 |
+|---|---|
+| 来源 | [rime-octagram-data](https://github.com/lotem/rime-octagram-data) 的 `zh-hans-t-essay-bgw.gram`（`hans` 分支） |
+| 许可 | **LGPL-3.0**（GNU Lesser General Public License v3.0，见上游 `LICENSE`） |
+| 本项目使用方式 | `tools/import_bigram.mjs` 仅提取简体词表字集内的 2–5 字高频搭配（裁剪为 750,000 条，5.72 MB `SHPBIG01` 有序哈希数组 `android/engine/src/main/resources/ime/bigrams.bin`），与本项目 GPL-3.0 兼容分发 |
+
+## 3. 端侧重排模型（Apache-2.0，可闭源商用）
 
 | 项 | 内容 |
 |---|---|
@@ -36,7 +44,7 @@
 > 但它随本仓库以 GPL-3.0 一并分发时，署名文件（`reranker/NOTICE`）必须保留，
 > 且 ONNX 图元数据中的 `attribution` 字段不得删除。
 
-## 3. 语音识别链路（MIT）— 移植自第三方项目
+## 4. 语音识别链路（MIT）— 移植自第三方项目
 
 | 项 | 内容 |
 |---|---|
@@ -77,7 +85,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## 4. 运行时依赖（通过 Gradle 拉取，不随源码分发）
+## 5. 运行时依赖（通过 Gradle 拉取，不随源码分发）
 
 | 组件 | 许可 | 用途 |
 |---|---|---|
@@ -86,7 +94,7 @@ SOFTWARE.
 > 端上的 HTTP 请求走 JDK 自带的 `HttpURLConnection`，JSON 用引擎层自己的 `MiniJson`，
 > 没有引入 OkHttp / Gson 等第三方客户端库。
 
-## 5. 服务端依赖（不在源码分发范围内）
+## 6. 服务端依赖（不在源码分发范围内）
 
 | 组件 | 说明 |
 |---|---|
@@ -98,6 +106,7 @@ SOFTWARE.
 
 - **本项目本体**：GPL-3.0
 - **分发的词库数据**：来自 rime-ice，GPL-3.0（→ 决定了本项目许可）
+- **本地 n-gram 搭配表**：来自 rime-octagram-data（`zh-hans-t-essay-bgw.gram`），LGPL-3.0（保留 `tools/import_bigram.mjs` 转换脚本，GPL-3.0 兼容）
 - **端侧重排模型权重**：Apache-2.0（可闭源商用，署名随包）
 - **移植的语音识别链路**：来自 @科技小辛 的 MIT 项目（上游源码不随仓库分发）
 - **云端模型**：按服务条款使用，本仓库不分发其任何权重或密钥

@@ -66,8 +66,23 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
     /** 当前是横屏还是竖屏：高度/宽度的范围、默认值、存哪一条都按它分。 */
     private var landscape: Boolean = false
 
+    var palette: ImePalette = ImeTheme.palette(context)
+        set(value) {
+            if (field != value) {
+                field = value
+                applyPalette()
+            }
+        }
+
     private val layoutChips = mutableMapOf<String, TextView>()
     private val finalChips = mutableMapOf<String, TextView>()
+    private val inkLabels = mutableListOf<TextView>()
+    private val mutedLabels = mutableListOf<TextView>()
+    private lateinit var cardBox: LinearLayout
+    private lateinit var titleText: TextView
+    private lateinit var closeBtn: TextView
+    private lateinit var resetBtn: TextView
+    private lateinit var doneBtn: TextView
     private lateinit var heightValue: TextView
     private lateinit var widthValue: TextView
     private lateinit var heightBar: SeekBar
@@ -151,33 +166,36 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             setPadding(dp(12f).toInt(), dp(6f).toInt(), dp(12f).toInt(), dp(6f).toInt())
             background = GradientDrawable().apply {
                 cornerRadius = dp(14f)
-                setColor(Color.WHITE)
+                setColor(palette.cardSurface)
             }
         }
+        cardBox = box
 
         // ---- 标题行 ----
         val title = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        titleText = TextView(context).apply {
+            text = "键盘设置"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.ink)
+        }
         title.addView(
-            TextView(context).apply {
-                text = "键盘设置"
-                textSize = 15f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(COLOR_INK)
-            },
+            titleText,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
+        closeBtn = TextView(context).apply {
+            text = "✕"
+            textSize = 17f
+            setTextColor(palette.muted)
+            gravity = Gravity.CENTER
+            contentDescription = "关闭"
+            setOnClickListener { listener?.onClose() }
+        }
         title.addView(
-            TextView(context).apply {
-                text = "✕"
-                textSize = 17f
-                setTextColor(COLOR_MUTED)
-                gravity = Gravity.CENTER
-                contentDescription = "关闭"
-                setOnClickListener { listener?.onClose() }
-            },
+            closeBtn,
             LinearLayout.LayoutParams(dp(30f).toInt(), dp(26f).toInt()),
         )
         box.addView(title)
@@ -255,16 +273,18 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         right.addView(sectionLabel("键盘大小"))
         dirHint = TextView(context).apply {
             textSize = 11f
-            setTextColor(COLOR_MUTED)
+            setTextColor(palette.muted)
             setPadding(0, 0, 0, dp(2f).toInt())
         }
+        mutedLabels += dirHint
         right.addView(dirHint)
 
         heightValue = TextView(context).apply {
             textSize = 12f
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setTextColor(COLOR_MUTED)
+            setTextColor(palette.muted)
         }
+        mutedLabels += heightValue
         heightBar = makeSeekBar(
             max = heightBarMax(),
         ) { pct ->
@@ -278,8 +298,9 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         widthValue = TextView(context).apply {
             textSize = 12f
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setTextColor(COLOR_MUTED)
+            setTextColor(palette.muted)
         }
+        mutedLabels += widthValue
         widthBar = makeSeekBar(
             max = ((ImeSettings.MAX_KB_WIDTH_RATIO - ImeSettings.MIN_KB_WIDTH_RATIO) * 100).toInt(),
         ) { pct ->
@@ -295,26 +316,28 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        resetBtn = makeButton("重置") {
+            layoutValue = ImeSettings.KEY_LAYOUT_RIGHT
+            finalValue = ImeSettings.FINAL_ARRANGE_FIXED
+            // “重置”只重置**当前方向**那一套——
+            // 把横屏调好的高度顺手清掉不是用户想要的。
+            heightScale = ImeSettings.defaultKbHeightScale(landscape)
+            widthRatio = ImeSettings.DEFAULT_KB_WIDTH_RATIO
+            heightBar.max = heightBarMax()
+            heightBar.progress = heightPct(heightScale)
+            widthBar.progress = widthPct(widthRatio)
+            heightValue.text = "${(heightScale * 100).toInt()}%"
+            widthValue.text = "${(widthRatio * 100).toInt()}%"
+            refreshChips()
+            listener?.onReset()
+        }
         bottom.addView(
-            makeButton("重置") {
-                layoutValue = ImeSettings.KEY_LAYOUT_RIGHT
-                finalValue = ImeSettings.FINAL_ARRANGE_FIXED
-                // “重置”只重置**当前方向**那一套——
-                // 把横屏调好的高度顺手清掉不是用户想要的。
-                heightScale = ImeSettings.defaultKbHeightScale(landscape)
-                widthRatio = ImeSettings.DEFAULT_KB_WIDTH_RATIO
-                heightBar.max = heightBarMax()
-                heightBar.progress = heightPct(heightScale)
-                widthBar.progress = widthPct(widthRatio)
-                heightValue.text = "${(heightScale * 100).toInt()}%"
-                widthValue.text = "${(widthRatio * 100).toInt()}%"
-                refreshChips()
-                listener?.onReset()
-            },
+            resetBtn,
             LinearLayout.LayoutParams(0, dp(34f).toInt(), 1f),
         )
+        doneBtn = makeButton("完成", primary = true) { listener?.onClose() }
         bottom.addView(
-            makeButton("完成", primary = true) { listener?.onClose() },
+            doneBtn,
             LinearLayout.LayoutParams(0, dp(34f).toInt(), 1f).also {
                 it.leftMargin = dp(8f).toInt()
             },
@@ -339,8 +362,9 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
     private fun sectionLabel(text: String): View = TextView(context).apply {
         this.text = text
         textSize = 12f
-        setTextColor(COLOR_MUTED)
+        setTextColor(palette.muted)
         setPadding(0, dp(4f).toInt(), 0, dp(2f).toInt())
+        mutedLabels += this
     }
 
     /**
@@ -357,12 +381,14 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val labelView = TextView(context).apply {
+            text = label
+            textSize = 13f
+            setTextColor(palette.ink)
+        }
+        inkLabels += labelView
         head.addView(
-            TextView(context).apply {
-                text = label
-                textSize = 13f
-                setTextColor(COLOR_INK)
-            },
+            labelView,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         head.addView(
@@ -385,9 +411,9 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         // 系统默认的滑杆左右留白太宽，实际能拖的轨道就剩一小截。
         val pad = dp(2f).toInt()
         setPadding(pad, 0, pad, 0)
-        progressTintList = ColorStateList.valueOf(COLOR_ACCENT)
-        thumbTintList = ColorStateList.valueOf(COLOR_ACCENT)
-        progressBackgroundTintList = ColorStateList.valueOf(0xFFC8CDD8.toInt())
+        progressTintList = ColorStateList.valueOf(palette.accent)
+        thumbTintList = ColorStateList.valueOf(palette.accent)
+        progressBackgroundTintList = ColorStateList.valueOf(palette.sliderTrack)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 onChange(progress)
@@ -407,7 +433,7 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         // ⚠ **必须单行**：列宽有限，文字一换行芯片就变成两行高，
         // 整个面板就被撑出屏幕底边了。
         isSingleLine = true
-        setTextColor(COLOR_INK)
+        setTextColor(palette.ink)
         setPadding(dp(9f).toInt(), dp(5f).toInt(), dp(9f).toInt(), dp(5f).toInt())
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -421,30 +447,58 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             this.text = text
             textSize = 14f
             gravity = Gravity.CENTER
-            setTextColor(if (primary) Color.WHITE else COLOR_INK)
+            setTextColor(if (primary) Color.WHITE else palette.ink)
             background = GradientDrawable().apply {
                 cornerRadius = dp(9f)
-                setColor(if (primary) COLOR_ACCENT else 0xFFEDEFF3.toInt())
+                setColor(if (primary) palette.accent else palette.chipNeutralBg)
             }
             setOnClickListener { onClick() }
         }
+
+    private fun applyPalette() {
+        cardBox.background = GradientDrawable().apply {
+            cornerRadius = dp(14f)
+            setColor(palette.cardSurface)
+        }
+        titleText.setTextColor(palette.ink)
+        closeBtn.setTextColor(palette.muted)
+        for (tv in inkLabels) tv.setTextColor(palette.ink)
+        for (tv in mutedLabels) tv.setTextColor(palette.muted)
+        heightBar.progressTintList = ColorStateList.valueOf(palette.accent)
+        heightBar.thumbTintList = ColorStateList.valueOf(palette.accent)
+        heightBar.progressBackgroundTintList = ColorStateList.valueOf(palette.sliderTrack)
+        widthBar.progressTintList = ColorStateList.valueOf(palette.accent)
+        widthBar.thumbTintList = ColorStateList.valueOf(palette.accent)
+        widthBar.progressBackgroundTintList = ColorStateList.valueOf(palette.sliderTrack)
+        resetBtn.setTextColor(palette.ink)
+        resetBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(9f)
+            setColor(palette.chipNeutralBg)
+        }
+        doneBtn.setTextColor(Color.WHITE)
+        doneBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(9f)
+            setColor(palette.accent)
+        }
+        refreshChips()
+    }
 
     /** 把「选中的」那几颗点成蓝底白字，其余是灰底黑字。 */
     private fun refreshChips() {
         for ((value, chip) in layoutChips) {
             val on = value == layoutValue
-            chip.setTextColor(if (on) Color.WHITE else COLOR_INK)
+            chip.setTextColor(if (on) Color.WHITE else palette.ink)
             chip.background = GradientDrawable().apply {
                 cornerRadius = dp(8f)
-                setColor(if (on) COLOR_ACCENT else 0xFFEDEFF3.toInt())
+                setColor(if (on) palette.accent else palette.chipNeutralBg)
             }
         }
         for ((value, chip) in finalChips) {
             val on = value == finalValue
-            chip.setTextColor(if (on) Color.WHITE else COLOR_INK)
+            chip.setTextColor(if (on) Color.WHITE else palette.ink)
             chip.background = GradientDrawable().apply {
                 cornerRadius = dp(8f)
-                setColor(if (on) COLOR_ACCENT else 0xFFEDEFF3.toInt())
+                setColor(if (on) palette.accent else palette.chipNeutralBg)
             }
         }
     }
@@ -464,10 +518,4 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         ((ratio - ImeSettings.MIN_KB_WIDTH_RATIO) * 100).toInt()
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
-
-    private companion object {
-        private val COLOR_INK = 0xFF171B23.toInt()
-        private val COLOR_MUTED = 0xFF6B7280.toInt()
-        private val COLOR_ACCENT = 0xFF2F6DF6.toInt()
-    }
 }

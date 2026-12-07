@@ -227,11 +227,45 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
 
     var listener: Listener? = null
 
+    /** 当前配色（随系统深色模式切换）。 */
+    var palette: ImePalette = ImeTheme.palette(context)
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    /** 英文模式大小写状态。 */
+    enum class ShiftState {
+        /** 小写 */
+        LOWER,
+        /** 单次大写（输入一个字母后自动回小写） */
+        ONCE,
+        /** 大写锁定 */
+        LOCK,
+    }
+
+    var shiftState: ShiftState = ShiftState.LOWER
+        set(value) {
+            if (field != value) {
+                field = value
+                upperCase = value != ShiftState.LOWER
+                if (mode == Mode.ENGLISH) layoutKeys()
+                invalidate()
+            }
+        }
+
+    private var lastShiftTapAt: Long = 0L
+
     /** 当前布局。 */
     var mode: Mode = Mode.CHINESE
         set(value) {
             if (field != value) {
                 field = value
+                if (value != Mode.ENGLISH && shiftState != ShiftState.LOWER) {
+                    shiftState = ShiftState.LOWER
+                }
                 layoutKeys()
                 invalidate()
             }
@@ -375,6 +409,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         get() = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
     // 退格键滑动手势
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var swipeKey: Key? = null
     private var downX = 0f
     private var downY = 0f
@@ -969,16 +1004,24 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     }
 
     private fun layoutEnglish(pad: Float, gap: Float, rowGap: Float, rowH: Float) {
-        val rows = ENGLISH_ROWS.map { letters ->
-            letters.map { k ->
-                Key(
-                    id = k,
-                    big = if (upperCase) k.uppercase() else k,
-                    sub = null,
-                    badge = null,
-                    rect = RectF(),
-                    kind = Kind.RAW,
-                )
+        val rows = ENGLISH_ROWS.mapIndexed { ri, letters ->
+            buildList {
+                if (ri == 2) {
+                    val shiftLabel = if (shiftState == ShiftState.LOCK) "⇪" else "⇧"
+                    add(Key("caps_shift", shiftLabel, null, null, RectF(), Kind.MODE))
+                }
+                for (k in letters) {
+                    add(
+                        Key(
+                            id = k,
+                            big = if (upperCase) k.uppercase() else k,
+                            sub = null,
+                            badge = null,
+                            rect = RectF(),
+                            kind = Kind.RAW,
+                        )
+                    )
+                }
             }
         }
         layoutRows(rows, pad, gap, rowGap, rowH)
@@ -988,10 +1031,10 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
      * 数字面板：按参考图的排法重做。
      *
      * ```
-     *   · \ / : ; ： ( | ×          ← 符号顶行
+     *   · \ / : ; ( ) = @ | ×     ← 符号顶行
      *   % │ 1   2   3 │ ⌫
      *   + │ 4   5   6 │ 空格
-     *   − │ 7   8   9 │ 动作键（蓝，跨两行）
+     *   - │ 7   8   9 │ 动作键（蓝，跨两行）
      *   * │ 返回 0  . │
      * 符号│           │
      * ```
@@ -1002,7 +1045,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         // 顶行符号
         val topH = dp(20f)
         val topY = pad
-        val syms = listOf("·", "\\", "/", ":", ";", "：", "(", "|", "×")
+        val syms = listOf("·", "\\", "/", ":", ";", "(", ")", "=", "@", "|", "×")
         val symW = (blockWidth - pad * 2 - gap * (syms.size - 1)) / syms.size
         syms.forEachIndexed { i, s ->
             val x = blockLeft + pad + i * (symW + gap)
@@ -1023,9 +1066,9 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val centerRight = blockLeft + blockWidth - pad - rightW - gap
         val colW = (centerRight - centerLeft - gap * 2) / 3f
 
-        // 左列：% + − * 符号（5 格，比中区的 4 行密一点，跟参考图一致）
+        // 左列：% + - * 符号（使用 ASCII '-'，便于输入负数/日期/连字符）
         val lh = (areaH - gap * 4) / 5f
-        listOf("%", "+", "−", "*").forEachIndexed { i, s ->
+        listOf("%", "+", "-", "*").forEachIndexed { i, s ->
             val y = areaTop + i * (lh + gap)
             keys += Key(s, s, null, null, RectF(blockLeft + pad, y, blockLeft + pad + leftW, y + lh), Kind.RAW)
         }
@@ -1113,13 +1156,14 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     // ------------------------------------------------------------------
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(COLOR_BG)
+        val p = palette
+        canvas.drawColor(p.bg)
         if (layout != Layout.FULL) {
             // 单手模式：字母区跟留白区之间画一道淡线，
             // 让「键盘只占这一边」这件事一眼看得出来，不至于以为屏幕那边坏了。
             val edge = if (layout == Layout.RIGHT) blockLeft else blockWidth
             stroke.strokeWidth = dp(1f)
-            stroke.color = COLOR_DEAD_BORDER
+            stroke.color = p.deadBorder
             canvas.drawLine(edge, 0f, edge, height.toFloat(), stroke)
         }
         for (key in keys) {
@@ -1180,10 +1224,10 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val top = (key.rect.top - h - dp(6f)).coerceAtLeast(0f)
         val box = RectF(left, top, left + w, top + h)
 
-        previewFill.color = if (dead) COLOR_DEAD_BG else COLOR_ACCENT
+        previewFill.color = if (dead) palette.deadBg else palette.accent
         canvas.drawRoundRect(box, dp(11f), dp(11f), previewFill)
 
-        previewText.color = if (dead) COLOR_DEAD_TEXT else Color.WHITE
+        previewText.color = if (dead) palette.deadText else Color.WHITE
         previewText.textSize = dp(24f)
         val maxW = w - dp(10f)
         while (previewText.measureText(label) > maxW && previewText.textSize > dp(10f)) {
@@ -1203,18 +1247,19 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             KeyFace(big = key.id, sub = null, badge = key.id, dead = false, accent = false)
         }
 
+        val p = palette
         fill.color = when {
-            key === pressed -> COLOR_PRESSED
-            face.dead -> COLOR_DEAD_BG
-            else -> COLOR_KEY_BG
+            key === pressed -> p.pressedBg
+            face.dead -> p.deadBg
+            else -> p.keyBg
         }
         canvas.drawRoundRect(key.rect, dp(8f), dp(8f), fill)
 
         stroke.strokeWidth = dp(if (face.accent) 1.6f else 1f)
         stroke.color = when {
-            face.accent -> COLOR_ACCENT
-            face.dead -> COLOR_DEAD_BORDER
-            else -> COLOR_KEY_BORDER
+            face.accent -> p.accent
+            face.dead -> p.deadBorder
+            else -> p.keyBorder
         }
         canvas.drawRoundRect(key.rect, dp(8f), dp(8f), stroke)
 
@@ -1230,7 +1275,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         // 键位字母角标：告诉用户「这个键上按的是哪个字母」。
         // 韵母位上主标签让给韵母了，角标就是唯一的找键线索，必须够大看得清。
         face.badge?.let { badge ->
-            badgeText.color = if (face.dead) COLOR_DEAD_TEXT else COLOR_BADGE
+            badgeText.color = if (face.dead) p.deadText else p.badge
             badgeText.textSize = dp(
                 when {
                     narrow -> 9.5f
@@ -1245,7 +1290,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val hasSub = !sub.isNullOrEmpty()
 
         // 主标签：声母位是声母，韵母位是韵母
-        bigText.color = if (face.dead) COLOR_DEAD_TEXT else COLOR_INK
+        bigText.color = if (face.dead) p.deadText else p.ink
         bigText.textSize = dp(
             when {
                 tight -> 13f
@@ -1272,7 +1317,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             // 键窄的时候只显示第一个韵母：「er/uan」→「er」。
             // 挤着显示两个在单手模式下根本看不清，倒不如只留常用的那个。
             var shown = if (narrow) sub.substringBefore('/') else sub
-            smallText.color = if (face.dead) COLOR_DEAD_TEXT else COLOR_MUTED
+            smallText.color = if (face.dead) p.deadText else p.muted
             smallText.isFakeBoldText = true
             // **拼音提示是小字**：它只是提示，按的是键上的大字。
             // 长的（「ia/ua」「ing/uai」「iang/uang」）再小一号——
@@ -1330,29 +1375,34 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawPlain(canvas: Canvas, key: Key) {
+        val p = palette
         // 字符键跟中文键一样白底，只有底栏的功能键是灰底
         val isAction = key.kind == Kind.SPACE || key.kind == Kind.BACKSPACE ||
             key.kind == Kind.MODE
+        val isShiftOnce = key.id == "caps_shift" && shiftState == ShiftState.ONCE
+        val isShiftLock = key.id == "caps_shift" && shiftState == ShiftState.LOCK
         fill.color = when {
-            key === pressed -> COLOR_PRESSED
+            key === pressed -> p.pressedBg
             // 动作键是品牌蓝——它是最该被一眼看到的那颗键
-            key.kind == Kind.ACTION -> COLOR_ACCENT
-            isAction -> COLOR_ACTION_BG
-            else -> COLOR_KEY_BG
+            key.kind == Kind.ACTION || isShiftLock -> p.accent
+            isShiftOnce -> p.pressedBg
+            isAction -> p.actionBg
+            else -> p.keyBg
         }
         canvas.drawRoundRect(key.rect, dp(8f), dp(8f), fill)
-        stroke.strokeWidth = dp(1f)
-        stroke.color = if (key.kind == Kind.ACTION) COLOR_ACCENT else COLOR_KEY_BORDER
+        stroke.strokeWidth = dp(if (isShiftOnce) 1.5f else 1f)
+        stroke.color = if (key.kind == Kind.ACTION || isShiftOnce || isShiftLock) p.accent else p.keyBorder
         canvas.drawRoundRect(key.rect, dp(8f), dp(8f), stroke)
 
         val label = when (key.kind) {
             Kind.SPACE -> spaceLabel
             else -> key.big
         }
-        bigText.color = when (key.kind) {
-            Kind.BACKSPACE -> COLOR_SUB
-            Kind.ACTION -> Color.WHITE
-            else -> COLOR_INK
+        bigText.color = when {
+            key.kind == Kind.BACKSPACE -> p.sub
+            key.kind == Kind.ACTION || isShiftLock -> Color.WHITE
+            isShiftOnce -> p.accent
+            else -> p.ink
         }
         bigText.textSize = dp(
             when {
@@ -1446,249 +1496,81 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val key = findKey(event.x, event.y)
-                pressed = key
-                downKey = key
-                swipeKey = if (key?.kind == Kind.BACKSPACE) key else null
-                downX = event.x
-                downY = event.y
-                swiped = false
-                // 滑动选候选 / 挪光标：字母区和**空格键**都认
-                // （空格键最大最顺手，用户多半在那儿滑；
-                //  退格键和侧边语音键各有各的手势，不抢）。
-                // 英文、数字、标点面板的键也算——没输入的时候，
-                // 在哪儿滑都能挪光标。
-                //
-                // ⚠ **没按到键也算**：手指落在键与键的缝隙里时，
-                // 只要起点在字母区范围内，滑动照样触发
-                // （用户反馈「滑动起始位置在键盘交叉处无法触发滑动」）。
-                swipeEligible = when {
-                    key != null -> key.kind == Kind.PINYIN ||
-                        key.kind == Kind.RAW ||
-                        key.kind == Kind.SPACE
-                    else -> letterArea?.contains(event.x, event.y) == true
-                }
-                reportedSteps = 0
-                reportedChars = 0
-                swiping = false
-                caretMode = false
-                caretSteps = 0
-                pressActive = true
-                if (key != null) {
-                    hapticFor(key, dead = isDeadKey(key))
-                    invalidate()
-                }
-                // 长按退格：先等一小会儿，没抬手就开始连删
-                stopRepeat()
-                if (key?.kind == Kind.BACKSPACE) {
-                    repeating = true
-                    handler.postDelayed(repeatDelete, REPEAT_DELAY_MS)
-                }
-                // 按住空格说话：**延迟到「手指没动」再问服务层**
-                // （有输入的时候空格是上屏，不能拿去说话）。
-                // 空格键上横滑是「选候选」，手指一动就把这一下取消掉。
-                if (key?.kind == Kind.SPACE) {
+                activePointerId = event.getPointerId(0)
+                startTouch(event.getX(0), event.getY(0))
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = event.actionIndex
+                val pid = event.getPointerId(idx)
+                val x = event.getX(idx)
+                val y = event.getY(idx)
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                    activePointerId = pid
+                    startTouch(x, y)
+                } else if (!swiping && !swiped && !caretMode && !voiceStarted) {
+                    // 多指连击 / 滚指：前一根手指还没抬起时按下下一颗键，
+                    // 先把前一指按下的键结算掉，再无缝切到新手指。
+                    cancelPendingTimers()
+                    val prev = downKey
+                    downKey = null
+                    pressed = null
+                    pressActive = false
                     voiceArmed = false
-                    voiceStarted = false
-                    handler.postDelayed(voiceHoldStarter, VOICE_HOLD_MS)
-                }
-                // 长按滑动 = 挪拼音光标：按住不动到阈值，这一滑就变成挪光标。
-                //
-                // 字母区随时可以；**空格键**只有在「按住说话」没占着它的时候才可以
-                // （见 [spaceLongPressForVoice]）——空格键最大最顺手，
-                // 用户按住那儿滑是很自然的动作，不该浪费掉。
-                val spaceOk = key?.kind != Kind.SPACE || !spaceLongPressForVoice
-                if (swipeEligible && spaceOk) {
-                    handler.postDelayed(longPressStarter, LONG_PRESS_MS)
+                    if (prev != null) {
+                        fire(prev)
+                        performClick()
+                    }
+                    activePointerId = pid
+                    startTouch(x, y)
                 }
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val dx = event.x - downX
-                val dy = event.y - downY
-                // 高亮/气泡：手指**动得够多**才取消。
-                //
-                // 以前是「手指不在按下时那颗键上就取消」——1 px 抖动跨过键边界
-                // 高亮就灭了，这一下看着像没按到。改成按位移判，跟
-                // [shouldFire] 的容差保持一致。
-                if (pressed != null && (abs(dx) > TOUCH_SLOP || abs(dy) > TOUCH_SLOP)) {
-                    pressed = null
-                    invalidate()
-                }
-                // 手指一动就取消「长按连删」和「按住说话」——
-                // 否则用户慢慢往下滑的时候，连删/录音已经先开始了，
-                // 滑动手势再触发一次，删掉的/录到的都不是他想要的那一段。
-                if (abs(dx) > TOUCH_SLOP || abs(dy) > TOUCH_SLOP) {
-                    if (repeating) stopRepeat()
-                    if (!voiceStarted) {
-                        handler.removeCallbacks(voiceHoldStarter)
-                        voiceArmed = false
-                    }
-                }
-                // 滑动识别：**只认横向**。
-                //
-                // 纵向的滑动（往上/往下划）**不算手势、不做任何事**——
-                // 以前它会让光标换行（很容易误触，用户反馈），
-                // 现在直接吃掉：既不挪光标，也不把那个字母打出来。
-                if (swipeEligible && !swiping) {
-                    val threshold = swipeThresholdPx()
-                    if (abs(dx) > threshold || abs(dy) > threshold) {
-                        swiping = true
-                        swiped = false          // 别把它误判成退格键的上滑/下滑
-                        repeating = false
-                        pressed = null
-                        // 手指已经滑起来了 → 这一下是**普通滑动**（选候选），
-                        // 不是长按之后才触发的「挪拼音光标」。
-                        handler.removeCallbacks(longPressStarter)
-                        invalidate()
-                    }
-                }
-                if (swiping) {
-                    if (caretMode && !cursorMode()) {
-                        // 长按之后的滑动。
-                        //
-                        // - 字母屏：挪**拼音里的光标**（手指不用离开键盘
-                        //   就能把光标挪到打错的音节上）。
-                        // - 笔画屏（辅码）：高亮候选栏里的**候选字**，
-                        //   滑动的步长跟选候选一致（44 dp 一个），不是拼音光标
-                        //   那种 12 dp 的小步——不信手的话一下就会滑过头。
-                        if (mode == Mode.STROKE) {
-                            val steps = candidateSteps(dx)
-                            if (steps != reportedSteps) {
-                                Log.d(
-                                    "ShuangpinIME",
-                                    "swipe: 辅码高亮 dx=$dx 步数=${steps - reportedSteps} (累计 $steps 个)",
-                                )
-                                listener?.onStrokeCharSwipe(steps - reportedSteps)
-                                reportedSteps = steps
-                            }
-                        } else {
-                            val chars = caretCharSteps(dx)
-                            if (chars != caretSteps) {
-                                Log.d(
-                                    "ShuangpinIME",
-                                    "swipe: 挪拼音光标 dx=$dx 步数=${chars - caretSteps} (累计 $chars 字)",
-                                )
-                                listener?.onPinyinCaretMove(chars - caretSteps)
-                                caretSteps = chars
-                            }
-                        }
-                    } else if (cursorMode()) {
-                        // 挪光标：横向按**字**挪，挪多少 = 手指走了多远 ÷ 一个字的宽度
-                        val chars = cursorCharSteps(dx)
-                        if (chars != reportedChars) {
-                            Log.d(
-                                "ShuangpinIME",
-                                "swipe: 挪光标 dx=$dx 步数=${chars - reportedChars} (累计 $chars 字)",
-                            )
-                            listener?.onLetterSwipe(chars - reportedChars)
-                            reportedChars = chars
-                        }
-                    } else {
-                        // 选候选：横向一步一个候选
-                        val steps = candidateSteps(dx)
-                        if (steps != reportedSteps) {
-                            Log.d(
-                                "ShuangpinIME",
-                                "swipe: 选候选 dx=$dx 步数=${steps - reportedSteps} (累计 $steps 个)",
-                            )
-                            listener?.onLetterSwipe(steps - reportedSteps)
-                            reportedSteps = steps
-                        }
-                    }
-                    return true
-                }
-                // 退格键上的纵向滑动
-                if (swipeKey != null && !swiped) {
-                    // 用 `>=` 而不是 `>`：斜着滑（45°）也要认，
-                    // 否则用户「斜着往上划」会被当成没滑，退格键毫无反应。
-                    if (abs(dy) > SWIPE_THRESHOLD && abs(dy) >= abs(dx)) {
-                        swiped = true
-                        repeating = false
-                        pressed = null
-                        invalidate()
-                        // 上滑之后**手指停住不动** = 「删全部」：
-                        // 起一个计时器，手指还按着就说明用户是故意的停顿。
-                        if (downY - event.y > 0) startSwipeHoldTimer()
-                    }
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID) return true
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx < 0) return true
+                handleMove(event.getX(idx), event.getY(idx))
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val idx = event.actionIndex
+                val pid = event.getPointerId(idx)
+                if (pid == activePointerId) {
+                    finishTouch(event.getX(idx), event.getY(idx))
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                 }
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
-                // 用**按下时**那颗键来判，不是抬起那一刻手上压着的。
-                // （[pressed] 在手指一动时就会被清掉，它只管高亮。）
-                val key = downKey
-                downKey = null
-                pressed = null
-                stopRepeat()
-                // 「按住说话」的装填是**延迟**问的：手指一抬就必须撤掉，
-                // 否则松手之后才开始录音（那时候用户已经不在按了）。
-                handler.removeCallbacks(voiceHoldStarter)
-                // 长按计时器同理：手指都抬了，不能再进「挪光标」模式
-                handler.removeCallbacks(longPressStarter)
-                pressActive = false
-                caretMode = false
-                invalidate()
-                // 滑动：这一下**不是**按键，别把字母打出来
-                if (swiping) {
-                    swipeKey = null
-                    swiped = false
-                    swipeEligible = false
-                    swiping = false
-                    performClick()
-                    return true
+                if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    val idx = event.findPointerIndex(activePointerId)
+                    val x = if (idx >= 0) event.getX(idx) else event.x
+                    val y = if (idx >= 0) event.getY(idx) else event.y
+                    finishTouch(x, y)
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                } else {
+                    pressed = null
+                    downKey = null
+                    pressActive = false
+                    invalidate()
                 }
-                // 「按住说话」：松手结束录音
-                if (voiceArmed) {
-                    // 这一下是「按住说话」：松手结束录音，不再上屏空格
-                    handler.removeCallbacks(voiceHoldStarter)
-                    if (voiceStarted) {
-                        listener?.onVoiceStop()
-                    } else {
-                        // 没到阈值就松手了 —— 那是普通的空格
-                        if (key != null && shouldFire(key, event.x, event.y)) {
-                            fire(key)
-                            performClick()
-                        }
-                    }
-                    voiceArmed = false
-                    voiceStarted = false
-                    swipeKey = null
-                    swiped = false
-                    return true
-                }
-                if (swiped && swipeKey != null) {
-                    // 上滑 = 退一格，下滑 = 撤销
-                    // 「上滑后停顿」已经触发过「删全部」，这一下就不要再退一格了
-                    if (downY - event.y > 0) {
-                        if (!swipeHoldFired) listener?.onSwipeUpDelete()
-                    } else {
-                        listener?.onUndo()
-                    }
-                    performClick()
-                } else if (key != null && shouldFire(key, event.x, event.y)) {
-                    fire(key)
-                    performClick()
-                }
-                swipeKey = null
-                swiped = false
-                stopSwipeHoldTimer()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 pressed = null
                 downKey = null
                 swipeKey = null
                 swiped = false
                 swipeEligible = false
                 swiping = false
-                stopRepeat()
-                stopSwipeHoldTimer()
-                handler.removeCallbacks(voiceHoldStarter)
-                handler.removeCallbacks(longPressStarter)
+                cancelPendingTimers()
                 pressActive = false
                 caretMode = false
                 if (voiceStarted) listener?.onVoiceCancel()
@@ -1699,6 +1581,189 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun cancelPendingTimers() {
+        stopRepeat()
+        stopSwipeHoldTimer()
+        handler.removeCallbacks(voiceHoldStarter)
+        handler.removeCallbacks(longPressStarter)
+    }
+
+    private fun startTouch(x: Float, y: Float) {
+        val key = findKey(x, y)
+        pressed = key
+        downKey = key
+        swipeKey = if (key?.kind == Kind.BACKSPACE) key else null
+        downX = x
+        downY = y
+        swiped = false
+        swipeEligible = when {
+            key != null -> key.kind == Kind.PINYIN ||
+                key.kind == Kind.RAW ||
+                key.kind == Kind.SPACE
+            else -> letterArea?.contains(x, y) == true
+        }
+        reportedSteps = 0
+        reportedChars = 0
+        swiping = false
+        caretMode = false
+        caretSteps = 0
+        pressActive = true
+        if (key != null) {
+            hapticFor(key, dead = isDeadKey(key))
+            invalidate()
+        }
+        stopRepeat()
+        if (key?.kind == Kind.BACKSPACE) {
+            repeating = true
+            handler.postDelayed(repeatDelete, REPEAT_DELAY_MS)
+        }
+        if (key?.kind == Kind.SPACE) {
+            voiceArmed = false
+            voiceStarted = false
+            handler.postDelayed(voiceHoldStarter, VOICE_HOLD_MS)
+        }
+        val spaceOk = key?.kind != Kind.SPACE || !spaceLongPressForVoice
+        if (swipeEligible && spaceOk) {
+            handler.postDelayed(longPressStarter, LONG_PRESS_MS)
+        }
+    }
+
+    private fun handleMove(x: Float, y: Float) {
+        val dx = x - downX
+        val dy = y - downY
+        if (pressed != null && (abs(dx) > TOUCH_SLOP || abs(dy) > TOUCH_SLOP)) {
+            pressed = null
+            invalidate()
+        }
+        if (abs(dx) > TOUCH_SLOP || abs(dy) > TOUCH_SLOP) {
+            if (repeating) stopRepeat()
+            if (!voiceStarted) {
+                handler.removeCallbacks(voiceHoldStarter)
+                voiceArmed = false
+            }
+        }
+        // 语音录音已开始时禁止转入滑动分支，避免松手后被 swiping 截走而无法结束录音。
+        if (!voiceStarted && swipeEligible && !swiping) {
+            val threshold = swipeThresholdPx()
+            if (abs(dx) > threshold || abs(dy) > threshold) {
+                swiping = true
+                swiped = false
+                repeating = false
+                pressed = null
+                handler.removeCallbacks(longPressStarter)
+                invalidate()
+            }
+        }
+        if (swiping) {
+            if (caretMode && !cursorMode()) {
+                if (mode == Mode.STROKE) {
+                    val steps = candidateSteps(dx)
+                    if (steps != reportedSteps) {
+                        Log.d(
+                            "ShuangpinIME",
+                            "swipe: 辅码高亮 dx=$dx 步数=${steps - reportedSteps} (累计 $steps 个)",
+                        )
+                        listener?.onStrokeCharSwipe(steps - reportedSteps)
+                        reportedSteps = steps
+                    }
+                } else {
+                    val chars = caretCharSteps(dx)
+                    if (chars != caretSteps) {
+                        Log.d(
+                            "ShuangpinIME",
+                            "swipe: 挪拼音光标 dx=$dx 步数=${chars - caretSteps} (累计 $chars 字)",
+                        )
+                        listener?.onPinyinCaretMove(chars - caretSteps)
+                        caretSteps = chars
+                    }
+                }
+            } else if (cursorMode()) {
+                val chars = cursorCharSteps(dx)
+                if (chars != reportedChars) {
+                    Log.d(
+                        "ShuangpinIME",
+                        "swipe: 挪光标 dx=$dx 步数=${chars - reportedChars} (累计 $chars 字)",
+                    )
+                    listener?.onLetterSwipe(chars - reportedChars)
+                    reportedChars = chars
+                }
+            } else {
+                val steps = candidateSteps(dx)
+                if (steps != reportedSteps) {
+                    Log.d(
+                        "ShuangpinIME",
+                        "swipe: 选候选 dx=$dx 步数=${steps - reportedSteps} (累计 $steps 个)",
+                    )
+                    listener?.onLetterSwipe(steps - reportedSteps)
+                    reportedSteps = steps
+                }
+            }
+            return
+        }
+        if (swipeKey != null && !swiped) {
+            if (abs(dy) > SWIPE_THRESHOLD && abs(dy) >= abs(dx)) {
+                swiped = true
+                repeating = false
+                pressed = null
+                invalidate()
+                if (downY - y > 0) startSwipeHoldTimer()
+            }
+        }
+    }
+
+    private fun finishTouch(x: Float, y: Float) {
+        val key = downKey
+        downKey = null
+        pressed = null
+        stopRepeat()
+        handler.removeCallbacks(voiceHoldStarter)
+        handler.removeCallbacks(longPressStarter)
+        pressActive = false
+        caretMode = false
+        invalidate()
+        if (voiceArmed || voiceStarted) {
+            handler.removeCallbacks(voiceHoldStarter)
+            if (voiceStarted) {
+                listener?.onVoiceStop()
+            } else if (!swiping && key != null && shouldFire(key, x, y)) {
+                fire(key)
+                performClick()
+            }
+            voiceArmed = false
+            voiceStarted = false
+            swipeKey = null
+            swiped = false
+            swipeEligible = false
+            swiping = false
+            stopSwipeHoldTimer()
+            return
+        }
+        if (swiping) {
+            swipeKey = null
+            swiped = false
+            swipeEligible = false
+            swiping = false
+            stopSwipeHoldTimer()
+            performClick()
+            return
+        }
+        if (swiped && swipeKey != null) {
+            if (downY - y > 0) {
+                if (!swipeHoldFired) listener?.onSwipeUpDelete()
+            } else {
+                listener?.onUndo()
+            }
+            performClick()
+        } else if (key != null && shouldFire(key, x, y)) {
+            fire(key)
+            performClick()
+        }
+        swipeKey = null
+        swiped = false
+        swipeEligible = false
+        stopSwipeHoldTimer()
     }
 
     override fun performClick(): Boolean {
@@ -1739,11 +1804,38 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     private fun fire(key: Key) {
         when (key.kind) {
             Kind.PINYIN -> listener?.onPinyinKey(key.id)
-            Kind.RAW -> listener?.onRawChar(key.id)
+            Kind.RAW -> {
+                val isEngLetter = mode == Mode.ENGLISH && key.id.length == 1 && key.id[0] in 'a'..'z'
+                val text = if (isEngLetter && upperCase) key.id.uppercase() else key.id
+                listener?.onRawChar(text)
+                if (isEngLetter && shiftState == ShiftState.ONCE) {
+                    shiftState = ShiftState.LOWER
+                    listener?.onCapsChanged(false)
+                }
+            }
             Kind.SPACE -> listener?.onSpace()
             Kind.BACKSPACE -> listener?.onBackspace()
             Kind.ACTION -> listener?.onAction()
             Kind.MODE -> when (key.id) {
+                "caps_shift" -> {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    shiftState = when (shiftState) {
+                        ShiftState.LOWER -> {
+                            lastShiftTapAt = now
+                            ShiftState.ONCE
+                        }
+                        ShiftState.ONCE -> {
+                            if (now - lastShiftTapAt <= CAPS_DOUBLE_TAP_MS) {
+                                ShiftState.LOCK
+                            } else {
+                                ShiftState.LOWER
+                            }
+                        }
+                        ShiftState.LOCK -> ShiftState.LOWER
+                    }
+                    listener?.onCapsChanged(upperCase)
+                }
+
                 "mode_english" -> {
                     val next = if (mode == Mode.CHINESE) Mode.ENGLISH else Mode.CHINESE
                     mode = next
@@ -1889,6 +1981,9 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
          */
         private const val VOICE_HOLD_MS = 300L
 
+        /** 英文 Shift 连点切到大写锁定的时间窗（ms）。 */
+        private const val CAPS_DOUBLE_TAP_MS = 400L
+
         /** 双拼布局：与原型一致。 */
         private val PINYIN_ROWS = listOf(
             listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
@@ -1911,8 +2006,8 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
 
         private val PUNCT_ROWS = listOf(
             listOf(",", ".", "?", "!", ";", ":", "'", "\"", "(", ")"),
-            listOf("，", "。", "？", "！", "、", "；", "：", "“", "”", "‘"),
-            listOf("）", "《", "》", "【", "】", "￥", "…", "·", "～", "—"),
+            listOf("，", "。", "？", "！", "、", "；", "：", "“", "”", "‘", "’"),
+            listOf("（", "）", "《", "》", "【", "】", "￥", "…", "·", "～", "—"),
         )
 
         /**
@@ -1922,19 +2017,5 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
          * 那个键就多余了（用户反馈「左侧语音按键改为常用标点」）。
          */
         private val SIDE_PUNCT = listOf("，", "。", "？", "！", "、", "；")
-
-        private const val COLOR_BG = 0xFFE9EBF0.toInt()
-        private const val COLOR_KEY_BG = 0xFFFFFFFF.toInt()
-        private const val COLOR_PRESSED = 0xFFDCE6FF.toInt()
-        private const val COLOR_ACTION_BG = 0xFFDDE1E8.toInt()
-        private const val COLOR_DEAD_BG = 0xFFE2E5EA.toInt()
-        private const val COLOR_KEY_BORDER = 0xFFD8DCE4.toInt()
-        private const val COLOR_DEAD_BORDER = 0xFFC9CED8.toInt()
-        private const val COLOR_INK = 0xFF171B23.toInt()
-        private const val COLOR_SUB = 0xFF5B6472.toInt()
-        private const val COLOR_MUTED = 0xFF98A1B0.toInt()
-        private const val COLOR_BADGE = 0xFF7A8494.toInt()
-        private const val COLOR_DEAD_TEXT = 0xFF7D8695.toInt()
-        private const val COLOR_ACCENT = 0xFF2F6DF6.toInt()
     }
 }

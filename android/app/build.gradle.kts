@@ -16,9 +16,9 @@ android {
         applicationId = "com.shuangpin.ime"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        // 第九个发布版 v0.0.9（发布包放在 发布版/v0.0.9/）
-        versionName = "0.0.9"
+        versionCode = 10
+        // 第十个发布版 v0.0.10（发布包放在 发布版/v0.0.10/）
+        versionName = "0.0.10"
 
         // 端侧重排模型用 ONNX Runtime。
         // onnxruntime-mobile 是精简版（整包 6.9 MB），全量 AAR 有 50 MB，装不下。
