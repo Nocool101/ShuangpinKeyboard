@@ -39,12 +39,15 @@ class ImeSettings(context: Context) {
 
     /**
      * 协议：
+     * - `auto`（默认）：**自动识别**——地址含 `/anthropic` `/api/plan` `/v1/messages`
+     *   走 Anthropic 兼容；`http://…`（自建/局域网）走自建服务；其余走 OpenAI 兼容。
+     *   识别错了会自动换另一种协议重试一次（见 `LexemeClient.doAuto`）。
      * - `service`：自建服务（`tools/lexeme_server.mjs`），**key 留在服务端**
-     * - `openai`：直连厂商（OpenAI 兼容），key 存在本机
-     * - `anthropic`：直连厂商（Anthropic 兼容），key 存在本机
+     * - `openai`：OpenAI 兼容（任意厂商，地址填 base），key 存在本机
+     * - `anthropic`：Anthropic 兼容（任意厂商，地址填 base），key 存在本机
      */
     var llmProtocol: String
-        get() = prefs.getString(KEY_LLM_PROTOCOL, PROTOCOL_SERVICE) ?: PROTOCOL_SERVICE
+        get() = prefs.getString(KEY_LLM_PROTOCOL, PROTOCOL_AUTO) ?: PROTOCOL_AUTO
         set(v) = prefs.edit().putString(KEY_LLM_PROTOCOL, v).apply()
 
     /** 服务地址。自建服务填 `http://192.168.x.x:8787`；直连填 API base（如 `https://api.x.com/v1`）。 */
@@ -57,7 +60,7 @@ class ImeSettings(context: Context) {
         get() = prefs.getString(KEY_LLM_MODEL, "") ?: ""
         set(v) = prefs.edit().putString(KEY_LLM_MODEL, v.trim()).apply()
 
-    /** API Key。**只用于直连厂商**；走自建服务时留在服务端，这里不用填。 */
+    /** API Key。**OpenAI / Anthropic 兼容时填**；走自建服务时留在服务端，这里不用填。 */
     var llmApiKey: String
         get() = prefs.getString(KEY_LLM_API_KEY, "") ?: ""
         set(v) = prefs.edit().putString(KEY_LLM_API_KEY, v.trim()).apply()
@@ -66,6 +69,26 @@ class ImeSettings(context: Context) {
     var llmTemperature: Float
         get() = prefs.getString(KEY_LLM_TEMPERATURE, "0.3")?.toFloatOrNull() ?: 0.3f
         set(v) = prefs.edit().putString(KEY_LLM_TEMPERATURE, v.toString()).apply()
+
+    /**
+     * **超级联想**：刚打完一个问句时，让云端给一条能直接上屏的简短答案。
+     *
+     * 默认开。只在「明显是问句」时发请求（句末问号 / 句尾带疑问词），
+     * 不是每句话都问；关掉之后完全不发这一类请求。
+     */
+    var superSuggestEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SUPER_SUGGEST, true)
+        set(v) = prefs.edit().putBoolean(KEY_SUPER_SUGGEST, v).apply()
+
+    /**
+     * **语音智能整理**：转写完之后让大模型去口水词、合并重复、处理改口、补标点。
+     *
+     * 默认开。原文**先上屏**，整理结果到了再替换（最多 10 秒窗口）；
+     * 拿不到就保留原文，不会阻塞出字。
+     */
+    var voicePolishEnabled: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_POLISH, true)
+        set(v) = prefs.edit().putBoolean(KEY_VOICE_POLISH, v).apply()
 
     /**
      * 键盘形态：
@@ -254,6 +277,16 @@ class ImeSettings(context: Context) {
         set(v) = prefs.edit().putBoolean(KEY_CORRECT_ENABLED, v).apply()
 
     /**
+     * **随打随纠**：输入过程中（拼音还没上屏）就让云端检查整句的同音错字。
+     *
+     * 默认开（但还受「启用云端功能」总开关和「启用自动纠错」约束）。
+     * 关掉之后仍然做「按上文消歧」，只是不再请求/采用整句修正。
+     */
+    var sentenceCorrectEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CORRECT_SENTENCE, true)
+        set(v) = prefs.edit().putBoolean(KEY_CORRECT_SENTENCE, v).apply()
+
+    /**
      * 纠错结果怎么落地：
      * - `false`：只在候选栏给一个「纠错建议」，用户点了才改（安全）
      * - `true`：识别出明显错别字就直接改掉（快，但有误改风险）
@@ -340,6 +373,18 @@ class ImeSettings(context: Context) {
         prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
     }
 
+    /**
+     * 协议已经改成「自动识别」：老配置里的 service/openai/anthropic、
+     * volc-ws/multipart/json 一律归到 auto。用户不用再选，识别规则见
+     * LexemeClient.doAuto 与 AsrProtocol.uploadFor。
+     *
+     * 放在类末尾（属性全部声明完之后）才能安全读写 [llmProtocol] / [asrProtocol]。
+     */
+    init {
+        if (llmProtocol != PROTOCOL_AUTO) llmProtocol = PROTOCOL_AUTO
+        if (asrProtocol != AsrProtocol.PROTOCOL_AUTO) asrProtocol = AsrProtocol.PROTOCOL_AUTO
+    }
+
     companion object {
         private const val PREFS = "shuangpin_settings"
         private const val KEY_MIGRATED = "migrated.legacy"
@@ -350,6 +395,12 @@ class ImeSettings(context: Context) {
         const val KEY_LLM_MODEL = "llm.model"
         const val KEY_LLM_API_KEY = "llm.apiKey"
         const val KEY_LLM_TEMPERATURE = "llm.temperature"
+
+        const val KEY_SUPER_SUGGEST = "super.suggest"
+
+        const val KEY_VOICE_POLISH = "voice.polish"
+
+        const val KEY_CORRECT_SENTENCE = "correct.sentence"
 
         const val KEY_RERANK_ENABLED = "rerank.enabled"
 
@@ -465,12 +516,17 @@ class ImeSettings(context: Context) {
         const val KEY_FLOAT_Y = "float.y"
 
         /** 自建服务协议。 */
+        /**
+         * 自动识别协议（默认）：用户只要填地址，不用选协议形状。
+         */
+        const val PROTOCOL_AUTO = "auto"
+
         const val PROTOCOL_SERVICE = "service"
 
-        /** 直连厂商（OpenAI 兼容）协议。 */
+        /** OpenAI 兼容协议（任意厂商，地址填 base）。 */
         const val PROTOCOL_OPENAI = "openai"
 
-        /** 直连厂商（Anthropic 兼容）协议。 */
+        /** Anthropic 兼容协议（任意厂商，地址填 base）。 */
         const val PROTOCOL_ANTHROPIC = "anthropic"
     }
 }

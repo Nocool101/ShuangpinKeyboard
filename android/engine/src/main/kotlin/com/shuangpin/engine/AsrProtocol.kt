@@ -42,6 +42,18 @@ object AsrProtocol {
     const val PROTOCOL_VOLC_WS = VolcAsrProtocol.PROTOCOL
 
     /**
+     * 该不该走 **WebSocket** 引擎。
+     *
+     * `auto` 时看地址（`wss://`）；显式 `volc-ws` 直接用。
+     * 设置页的「测试连接」和 `VoiceController` 必须用**同一个判断**——
+     * 之前测试页只看 `protocol == volc-ws`，auto 时把 wss 地址丢给 HTTP 引擎，
+     * 报 `unknown protocol: wss`（用户实测）。
+     */
+    fun isWebSocket(protocol: String, endpoint: String): Boolean =
+        protocol == PROTOCOL_VOLC_WS ||
+            (protocol == PROTOCOL_AUTO && endpoint.trim().startsWith("wss://"))
+
+    /**
      * 该用哪种上传方式。
      *
      * ## 为什么不能只靠地址猜
@@ -62,7 +74,9 @@ object AsrProtocol {
     fun uploadFor(protocol: String, endpoint: String): Upload = when (protocol) {
         PROTOCOL_MULTIPART -> Upload.MULTIPART
         PROTOCOL_JSON -> Upload.JSON
-        else -> if (endpoint.contains("audio/transcriptions")) Upload.MULTIPART else Upload.JSON
+        else -> if (endpoint.contains("audio/transcriptions") ||
+            endpoint.contains("speech_to_text")
+        ) Upload.MULTIPART else Upload.JSON
     }
 
     /**

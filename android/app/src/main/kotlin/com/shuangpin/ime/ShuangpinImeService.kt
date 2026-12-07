@@ -30,9 +30,12 @@ import com.shuangpin.engine.ActionKind
 import com.shuangpin.engine.Candidate
 import com.shuangpin.engine.CandidateKind
 import com.shuangpin.engine.Candidates
+import com.shuangpin.engine.ContextWords
+import com.shuangpin.engine.CorrectionMemory
 import com.shuangpin.engine.Corrections
 import com.shuangpin.engine.CursorMove
 import com.shuangpin.engine.DataLoader
+import com.shuangpin.engine.Extras
 import com.shuangpin.engine.FileCharPreference
 import com.shuangpin.engine.FileUserDict
 import com.shuangpin.engine.InitialInputMode
@@ -44,6 +47,8 @@ import com.shuangpin.engine.InputStage
 import com.shuangpin.engine.InputSnapshot
 import com.shuangpin.engine.Learning
 import com.shuangpin.engine.LexemeRequest
+import com.shuangpin.engine.LexemeReply
+import com.shuangpin.engine.LexemeTask
 import com.shuangpin.engine.NextWords
 import com.shuangpin.engine.PanelPick
 import com.shuangpin.engine.PinyinEngine
@@ -191,6 +196,14 @@ class ShuangpinImeService : InputMethodService() {
      * 云端那份到了会补在后面（它更聪明，但要走一次大模型）。
      */
     private var localNextWords: List<String> = emptyList()
+
+    /**
+     * **超级联想的答案**（云端给的，疑问句才问）。
+     *
+     * 用户刚上屏「大整数分解是什么意思」，模型给一两句能直接上屏的解释。
+     * 只在「没有正在输入的拼音」时显示——选字时候选栏每一格都该是字。
+     */
+    private var answers: List<String> = emptyList()
 
     /**
      * **剪贴板里刚复制的那段文字**（null = 没有 / 已经用过了）。
@@ -369,6 +382,21 @@ class ShuangpinImeService : InputMethodService() {
     private var cloudBoostPinyin: String? = null
 
     /**
+     * **当前这串拼音的整句修正**（云端「随打随纠」给的）。
+     *
+     * 和 [cloudBoost] 是两个方向：
+     * - `cloudBoost`：候选池内部重排（「智慧 / 指挥」哪个对）；
+     * - `sentenceFixes`：候选池里**没有**的正确拼法（「注意保南」→「注意保暖」）。
+     */
+    private var sentenceFixes: List<String> = emptyList()
+
+    /** 这些修正对应的是哪一串拼音（对不上就不显示）。 */
+    private var sentenceFixPinyin: String? = null
+
+    /** 上一次「整句随打随纠」请求的键：同一批内容不重复问。 */
+    private var lastCloudSentenceKey: String? = null
+
+    /**
      * 语音输入：没有输入的时候按住空格说话，松手结束。
      *
      * 跟 [lexeme] 一样，**必须在 onCreate 里建**（构造期没有 Context）。
@@ -377,6 +405,18 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 语音的状态（录音中 / 识别中），用来在候选栏上提示。 */
     private var voiceState: VoiceController.State = VoiceController.State.IDLE
+
+    /**
+     * **正在等云端整理的那段语音原文**（null = 没有在等）。
+     *
+     * 语音是「原文先上屏，整理结果到了再替换」：
+     * 用户说完立刻看到字，不用等模型；整理只改**刚上屏的那一段**，
+     * 用户已经开始继续输入就不替换了（见 [applyVoicePolish] 的守卫）。
+     */
+    private var voicePolishTarget: String? = null
+
+    /** 语音原文是什么时候上屏的（超过窗口就不替换了）。 */
+    private var voicePolishAt: Long = 0L
 
     /**
      * 纠错建议：刚上屏那段文字 + 大模型给的改正版。
@@ -389,6 +429,14 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 全部设置（云端模型、端侧重排、语音、纠错）。 */
     private var settings: ImeSettings? = null
+
+    /**
+     * **纠错记忆**：用户接受过的「错 → 对」片段。
+     *
+     * 下次同样的片段再出现，本地直接给改正版，不用再等云端。
+     * 落盘在 `filesDir/correction_memory.tsv`（只有几十条，同步加载不卡）。
+     */
+    private var correctionMemory: CorrectionMemory? = null
 
     /**
      * 输入停下来之后再问云端。
@@ -615,6 +663,9 @@ class ShuangpinImeService : InputMethodService() {
 
         // 云端联想控制器：必须在这里建（见字段注释）
         lexeme = LexemeController(this)
+
+        // 纠错记忆：小文件，同步读；下次相同的错字片段直接命中
+        correctionMemory = CorrectionMemory(File(filesDir, CORRECTION_MEMORY_FILE))
 
         // 语音：按住空格说话
         voice = VoiceController(
@@ -2052,13 +2103,35 @@ class ShuangpinImeService : InputMethodService() {
         // 非中文模式没有候选，候选栏整体隐藏但**保留占位**（INVISIBLE 而非 GONE），
         // 否则布局塌陷、键盘上移，键位就漂了。
         if (rawMode) {
-            scroll.visibility = View.INVISIBLE
+            // 非中文模式：没有拼音候选，但**公式 / 日期 / Emoji / 剪贴板**还能给。
+            // 公式几乎只在英文/数字键盘上用（用户打 `12*8`），
+            // 所以不能因为「当前是 raw 模式」就把附加推荐一起关掉。
+            val extras = extrasCandidates()
+            val clip = clipboardCandidate()
+            val items = (if (clip != null) listOf(clip) else emptyList()) + extras
+            val sig = "raw|" + items.joinToString("|") { it.text }
             candidateIndicator?.visibility = View.INVISIBLE
-            lastCandidateSig = null
-            lastCandidatePinyin = null
-            topCandidateText = null
-            resetCandidateSelection()
-            scroll.scrollTo(0, 0)
+            if (items.isEmpty()) {
+                scroll.visibility = View.INVISIBLE
+                lastCandidateSig = null
+                lastCandidatePinyin = null
+                topCandidateText = null
+                resetCandidateSelection()
+                scroll.scrollTo(0, 0)
+                return
+            }
+            scroll.visibility = View.VISIBLE
+            topCandidateText = items.firstOrNull()?.text
+            if (sig != lastCandidateSig) {
+                lastCandidateSig = sig
+                lastCandidatePinyin = null
+                bar.removeAllViews()
+                chipHolders.clear()
+                candidateItems = items
+                items.forEachIndexed { i, item ->
+                    addChip(item, isFirst = i == 0)
+                }
+            }
             return
         }
 
@@ -2086,7 +2159,9 @@ class ShuangpinImeService : InputMethodService() {
         // 那正是「用户刚打完一个词，接下来可能想打什么」的用处所在。
         // 智能标点也算一项：它跟「下一词」是一句话的两种收尾方式。
         val smartPunct = smartPunctuation()
-        val hasNext = nextWords.isNotEmpty() || localNextWords.isNotEmpty() || smartPunct != null
+        val extras = extrasCandidates()
+        val hasNext = nextWords.isNotEmpty() || localNextWords.isNotEmpty() || smartPunct != null ||
+            answers.isNotEmpty() || extras.isNotEmpty()
         val hasCorrection = correctionFixed != null
         // 剪贴板：刚复制的那段文字摆在最前面
         val clip = clipboardCandidate()
@@ -2125,17 +2200,32 @@ class ShuangpinImeService : InputMethodService() {
         // 但要**盖过**前面的所有排序（云端提升也会重排 kept 那组）。
         val withCorrRerank = applyCorrectionRerank(boosted)
         val withNext = insertNextWords(withCorrRerank)
+        // 超级联想的答案：刚上屏的是问句时，给一条能直接上屏的解释
+        val withAnswer = insertAnswers(withNext)
+        // 附加推荐（Emoji / 日期 / 公式）：本地规则算的，0 延迟。
+        // 摆在「下一词」后面——先给接着打的文字，再给顺手能点的工具。
+        val withExtras = insertExtras(withAnswer)
         // 智能标点：根据已上屏的句尾语气给一个标点（「你是谁」→「？」）。
         // 摆在联想词后面：先给「接下来打什么」，标点是这句话的收尾。
-        val withPunct = insertSmartPunctuation(withNext)
+        val withPunct = insertSmartPunctuation(withExtras)
         val withCorrection = insertCorrection(withPunct)
         // 后台算出来的长句纠错：纠正后的整句摆最前面
         val withAsyncCorrection = insertAsyncCorrections(withCorrection)
+        // 云端「随打随纠」的整句修正（还没上屏的这串拼音）
+        val withSentenceFix = insertSentenceFixes(withAsyncCorrection)
+        // 本地即时语境纠错（0 延迟，不等云端）
+        val withLocalFix = insertLocalFix(withSentenceFix)
         // 逐字修改的结果最后套上——重排、联想、纠错都不该把它冲掉
-        val finalItems = applyCharEdit(withAsyncCorrection)
+        val finalItems = applyCharEdit(withLocalFix)
         // 画不出来的字不进候选栏（扩展区的字手机字体多半没有字形 → 一片空白）。
         // 放在最后一步：重排/消歧看到的候选池不动，那份池子要和评估端一致。
-        var visibleItems = finalItems.filter { isRenderableText(it.text) }
+        //
+        // **附加推荐 / 超级联想例外**：Emoji 是「多个码点组成一个字」（❤️ = U+2764+U+FE0F），
+        // 逐码点 `hasGlyph` 会把变体选择符判成画不出来，整个候选就没了。
+        var visibleItems = finalItems.filter {
+            it.kind == CandidateKind.ANSWER || it.kind == CandidateKind.EXTRA ||
+                isRenderableText(it.text)
+        }
         // 剪贴板摆最前面：用户刚复制的东西，点一下（或按空格）就能上屏
         if (clip != null) visibleItems = listOf(clip) + visibleItems
         val sig = session.pinyin + "|" + visibleItems.joinToString("|") { it.text }
@@ -2487,6 +2577,24 @@ class ShuangpinImeService : InputMethodService() {
         // 每一组的第一颗：左边空一段 + 一根分隔线，
         // 用户一眼看得出「这批是「北风」那组的，下一批是「卷地」那组的」。
         val groupGap = if (groupStart) dp(10f).toInt() else 0
+        // 超级联想的答案：前面标一个 💡，跟「候选词」区分开。
+        // 文案不往 chip.text 里塞 —— 那是点一下真正上屏的内容。
+        if (item.kind == CandidateKind.ANSWER) {
+            val tv = TextView(this).apply {
+                text = "💡 ${item.text}"
+                textSize = 16f
+                setTextColor(palette.corrSentenceText)
+                setPadding(dp(12f).toInt(), dp(4f).toInt(), dp(12f).toInt(), dp(4f).toInt())
+                setBackgroundColor(palette.corrSentenceBg)
+                setOnClickListener { commitChip(item) }
+            }
+            candidateBar?.addView(tv)
+            chipHolders += ChipHolder(
+                item, tv, listOf(tv), emptyList(),
+                palette.corrSentenceBg, palette.corrSentenceText,
+            )
+            return
+        }
         // 剪贴板：单独画。它不是候选词，是个「刚复制的东西」——
         // 摆最前面，标成剪贴板的样子（用户一眼知道这不是候选）。
         if (item.kind == CandidateKind.CLIPBOARD) {
@@ -2672,10 +2780,16 @@ class ShuangpinImeService : InputMethodService() {
         item.kind == CandidateKind.NEXT_WORD -> palette.nextWordText
         // 智能标点：也是蓝色——它跟下一词同属「联想区」
         item.kind == CandidateKind.PUNCT -> palette.nextWordText
+        // 附加推荐（Emoji / 日期 / 公式）：同属「联想区」，用同一套蓝色
+        item.kind == CandidateKind.EXTRA -> palette.nextWordText
         // 自动纠错（本地拼音容错）：深绿——「这条是帮你改过的」
         item.kind == CandidateKind.CORRECTION -> palette.corrText
         // 云端整句纠错：紫红——「这是大模型改的整句」
         item.kind == CandidateKind.CORRECTION_TEXT -> palette.corrSentenceText
+        // 输入中的整句修正：同一套紫红——「这是大模型改的、还没上屏的那句」
+        item.kind == CandidateKind.CORRECTION_SENTENCE -> palette.corrSentenceText
+        // 超级联想的答案：也是大模型给的，同一套紫红
+        item.kind == CandidateKind.ANSWER -> palette.corrSentenceText
         // 云端按上文消歧后提上来的：深蓝，一眼能看出「这个是结合上文挑的」
         item.promoted -> palette.promotedText
         else -> palette.ink
@@ -2698,7 +2812,10 @@ class ShuangpinImeService : InputMethodService() {
         item.kind == CandidateKind.USER -> palette.userBg
         item.kind == CandidateKind.CORRECTION -> palette.corrBg
         item.kind == CandidateKind.CORRECTION_TEXT -> palette.corrSentenceBg
+        item.kind == CandidateKind.CORRECTION_SENTENCE -> palette.corrSentenceBg
+        item.kind == CandidateKind.ANSWER -> palette.corrSentenceBg
         item.kind == CandidateKind.PUNCT -> palette.punctBg
+        item.kind == CandidateKind.EXTRA -> palette.punctBg
         item.promoted -> palette.promotedBg
         else -> 0
     }
@@ -2716,8 +2833,14 @@ class ShuangpinImeService : InputMethodService() {
         CandidateKind.EXTENSION, CandidateKind.NEXT_WORD -> 17f
         // 智能标点：单独一格，字号给大一点，拇指好点
         CandidateKind.PUNCT -> 20f
+        // 附加推荐：跟下一词同一档
+        CandidateKind.EXTRA -> 17f
         // 云端整句纠错：一整句话，字号小一档才放得下
         CandidateKind.CORRECTION_TEXT -> 16f
+        // 输入中的整句修正：同上
+        CandidateKind.CORRECTION_SENTENCE -> 16f
+        // 超级联想的答案：一整句解释，同档
+        CandidateKind.ANSWER -> 16f
         // 剪贴板：内容可能很长，小一号才放得下
         CandidateKind.CLIPBOARD -> 16f
     }
@@ -2755,6 +2878,20 @@ class ShuangpinImeService : InputMethodService() {
             CandidateKind.CORRECTION_TEXT -> applyCorrection()
             // 智能标点：当作原始字符上屏（它会把中文上下文打断，不再接着联想）
             CandidateKind.PUNCT -> commitRaw(item.text)
+            // 附加推荐（Emoji / 日期 / 公式）：整条上屏。
+            // 直接走 commitToHost，**不进用户词库**：它们不是用户用拼音打出来的词，
+            // 学进去只会污染自学习词库（同一个拼音下次冒出个日期）。
+            CandidateKind.EXTRA -> {
+                commitToHost(item.text, followUp = false)
+                // 表情/日期/公式不学（learnText 里会过滤掉非纯中文）
+                learnText(item.text)
+            }
+            // 超级联想：答案整条上屏（同样不进用户词库，也不必再联想）
+            CandidateKind.ANSWER -> {
+                commitToHost(item.text, followUp = false)
+                // 点过的答案学下来：下次同样的拼音/上下文直接给
+                learnText(item.text)
+            }
             // 剪贴板：整段上屏
             CandidateKind.CLIPBOARD -> commitClipboard()
             // 词：可能是整串，也可能只是分词切出来的其中一段。
@@ -3367,7 +3504,8 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 是不是「纠错」类的候选（本地拼音容错 + 云端整句纠错）。 */
     private fun isCorrectionKind(kind: CandidateKind): Boolean =
-        kind == CandidateKind.CORRECTION || kind == CandidateKind.CORRECTION_TEXT
+        kind == CandidateKind.CORRECTION || kind == CandidateKind.CORRECTION_TEXT ||
+            kind == CandidateKind.CORRECTION_SENTENCE
 
     // ------------------------------------------------------------------
     // 候选栏翻页
@@ -3402,6 +3540,19 @@ class ShuangpinImeService : InputMethodService() {
     private val strokeMaxPicks = 2
 
     /**
+     * 刚选好一个字（辅码选完候选字），**下一步还没开始**。
+     *
+     * 用来把候选栏切成两种形态：
+     * - `false`（正在给某个字选笔画）：候选栏**只显示这一个字**；
+     * - `true`（刚选好）：候选栏显示**整句**（让你确认结果），
+     *   点整句里的任意字可以接着改它。
+     *
+     * 用户要求：「选择了保开始输入辅码时其他字都不要显示，
+     * 只显示保这个字，选好之后再全部显示注意保暖」。
+     */
+    private var strokeJustPicked = false
+
+    /**
      * 用户自己的笔顺习惯（「ying + 乙丿 → 颖」）。
      *
      * 文件很小，在 onCreate 里同步加载；learn 后延迟落盘。
@@ -3427,6 +3578,7 @@ class ShuangpinImeService : InputMethodService() {
         editBase = null
         strokeMode = true
         strokeInput = ""
+        strokeJustPicked = false
         strokeSyllable = 0
         resetStrokeCharSelection()
         // 预览的基准文本 = 当前第一候选（就是空格会上屏的那条）
@@ -3442,6 +3594,15 @@ class ShuangpinImeService : InputMethodService() {
     /** 退出形码模式：键盘回到字母屏，候选栏回到正常候选。 */
     private fun exitStroke() {
         if (!strokeMode) return
+        // 选好过（改过字）→ 把改后的整句记进逐字修改映射：
+        // 退出辅码后候选栏仍显示改好的那句，空格上屏不会把改动丢掉。
+        val changed = strokeOrig ?: strokeBase
+        val original = session.sentence
+        if (changed != null && changed.isNotEmpty() &&
+            changed != original && changed.length == original.length
+        ) {
+            charEdits[original] = changed
+        }
         resetStrokeState()
         currentMode = ShuangpinKeyboardView.Mode.CHINESE
         keyboard?.mode = ShuangpinKeyboardView.Mode.CHINESE
@@ -3454,6 +3615,7 @@ class ShuangpinImeService : InputMethodService() {
         if (!strokeMode) return
         strokeMode = false
         strokeInput = ""
+        strokeJustPicked = false
         strokeBase = null
         strokeOrig = null
         strokeSyllable = 0
@@ -3477,6 +3639,8 @@ class ShuangpinImeService : InputMethodService() {
     private fun appendStroke(stroke: String) {
         if (!StrokeData.isStroke(stroke)) return
         if (strokeInput.length >= strokeMaxPicks) return
+        // 按了笔画 = 正在给这个字选 → 候选栏回到单字形态
+        strokeJustPicked = false
         strokeInput += stroke
         // 候选变了，高亮的是上一批字，不能留着
         resetStrokeCharSelection()
@@ -3489,6 +3653,8 @@ class ShuangpinImeService : InputMethodService() {
         val last = session.pending.size - 1
         if (last <= 0) return
         strokeSyllable = (strokeSyllable + steps).coerceIn(0, last)
+        // 换了字 → 候选栏回到「只显示这一个字」的形态
+        strokeJustPicked = false
         // 换了音节，候选字整排都变了，高亮作废
         resetStrokeCharSelection()
         // **换字就清笔画**：上一字输入的首末笔只能过滤上一字，
@@ -3556,26 +3722,71 @@ class ShuangpinImeService : InputMethodService() {
         // 没高亮才回第一页；高亮时下面会按选中项滚回去（不然滑到哪里都归零）
         if (strokeCharIndex < 0) scroll.scrollTo(0, 0)
 
-        // ① 整句预览 + 高亮
-        addStrokePreview(splitChars(base), strokeSyllable)
-        // ② 过滤后的候选字
-        for (ch in shown) addStrokeChar(ch)
-        // 重新画选中态（候选字被重建了）
-        applyStrokeCharSelection()
-        if (strokeCharIndex >= 0) scrollStrokeCharToSelected()
-        // 告诉用户下一步做什么（这一屏没有字母键，没提示会像卡住了）
-        when {
-            shown.isEmpty() && strokeInput.length >= 2 ->
-                addStrokeHint("没有首笔「${strokeInput[0]}」末笔「${strokeInput[1]}」的字")
-            strokeInput.isEmpty() -> addStrokeHint("按第一笔")
-            strokeInput.length == 1 -> addStrokeHint("再按最后一笔")
-            // 有结果时也把条件摆出来：用户一眼能看出系统认的是哪两笔
-            // （「师」的末笔是右边「巾」中间那一竖，常被误看成横折）
-            else -> addStrokeHint(
-                "首笔${strokeInput[0]} 末笔${strokeInput[1]} · ${shown.size} 个"
+        // ① 预览 + 候选字
+        if (strokeInput.isEmpty()) {
+            // **还没输入辅码**（刚进来 / 刚选好一个字）：显示整句。
+            // 用户要求：「不输入辅码的情况下显示整句，输入辅码之后才只显示对应的字，
+            // 选好之后继续保持整句」。
+            addStrokePreview(splitChars(base), strokeSyllable, clickable = true)
+            for (ch in shown) addStrokeChar(ch)
+            applyStrokeCharSelection()
+            if (strokeCharIndex >= 0) scrollStrokeCharToSelected()
+            addStrokeHint(
+                if (strokeJustPicked) "已选好 · 点一个字继续改，或点「返回」收起辅码"
+                else "点一个字 / 长按空格横滑切换，按第一笔开始筛"
             )
+        } else {
+            // **正在输辅码**：只显示当前这个字。
+            // 整句里其他字此时全是干扰（用户反馈「只显示保这个字」）。
+            val current = baseItems.getOrNull(strokeSyllable) ?: ""
+            addStrokePreview(listOf(current), 0, big = true)
+            // ② 过滤后的候选字
+            for (ch in shown) addStrokeChar(ch)
+            // 重新画选中态（候选字被重建了）
+            applyStrokeCharSelection()
+            if (strokeCharIndex >= 0) scrollStrokeCharToSelected()
+            // 告诉用户下一步做什么（这一屏没有字母键，没提示会像卡住了）
+            when {
+                shown.isEmpty() && strokeInput.length >= 2 ->
+                    addStrokeHint("没有首笔「${strokeInput[0]}」末笔「${strokeInput[1]}」的字")
+                strokeInput.length == 1 -> addStrokeHint("再按最后一笔")
+                // 有结果时也把条件摆出来：用户一眼能看出系统认的是哪两笔
+                // （「师」的末笔是右边「巾」中间那一竖，常被误看成横折）
+                else -> addStrokeHint(
+                    "首笔${strokeInput[0]} 末笔${strokeInput[1]} · ${shown.size} 个"
+                )
+            }
         }
         updatePageInfo()
+    }
+
+    /**
+     * 辅码改完一个字后，把**后面的音节按新语境重新选一遍**。
+     *
+     * 用户例子：`daxueshixuema` 本地拼成「大学史学吗」，他进辅码把「学」
+     * 改成「雪」——后面的「史学吗」如果还留着，就得逐字改三次。
+     *
+     * 这里用**逐音节的默认字 / 单字偏好**重选后面的部分：
+     * - 刚改的那个字已经学了单字偏好（`learnCharPreference`），
+     *   所以后面同音的 `xue` 会优先「雪」；
+     * - `shi` 默认「是」、`ma` 默认「吗」；
+     * - 拼起来就是「大雪是雪吗」，用户直接空格上屏。
+     *
+     * 只重选**已改位置之后**的部分，前面（包括用户刚改的字）原样保留。
+     * 某个音节没有候选字就整体放弃（返回原整句），宁可不动也不拼出半句。
+     */
+    private fun refineAfterEdit(edited: String, editedIndex: Int): String {
+        val syllables = session.pending.map { it.syllable ?: "" }
+        if (edited.length != syllables.size) return edited
+        if (editedIndex !in syllables.indices) return edited
+        val sb = StringBuilder(edited.length)
+        sb.append(edited, 0, editedIndex + 1)
+        for (i in (editedIndex + 1) until syllables.size) {
+            val ch = engine.candidateCharListPreferred(syllables[i]).firstOrNull()
+                ?: return edited
+            sb.append(ch)
+        }
+        return sb.toString()
     }
 
     /**
@@ -3626,7 +3837,20 @@ class ShuangpinImeService : InputMethodService() {
     private fun splitChars(text: String): List<String> = chars(text)
 
     /** 整句预览：第 highlight 个字蓝底白字。 */
-    private fun addStrokePreview(items: List<String>, highlight: Int) {
+    /**
+     * 辅码模式的预览。
+     *
+     * @param items       要显示的字（正在改 → 只传那一个字；已选好 → 传整句）
+     * @param highlight   哪个字高亮（整句时是当前音节）
+     * @param clickable   整句里的字能不能点（点了就切到那个字继续改）
+     * @param big        单字预览放大一号（正在改的那个字要一眼看清）
+     */
+    private fun addStrokePreview(
+        items: List<String>,
+        highlight: Int,
+        clickable: Boolean = false,
+        big: Boolean = false,
+    ) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3636,15 +3860,34 @@ class ShuangpinImeService : InputMethodService() {
             box.addView(
                 TextView(this).apply {
                     text = ch
-                    textSize = 20f
+                    textSize = if (big) 26f else 20f
                     gravity = Gravity.CENTER
                     includeFontPadding = false
-                    setPadding(dp(3f).toInt(), dp(1f).toInt(), dp(3f).toInt(), dp(1f).toInt())
+                    setPadding(
+                        dp(if (big) 10f else 3f).toInt(),
+                        dp(if (big) 2f else 1f).toInt(),
+                        dp(if (big) 10f else 3f).toInt(),
+                        dp(if (big) 2f else 1f).toInt(),
+                    )
                     if (i == highlight) {
                         setTextColor(android.graphics.Color.WHITE)
                         setBackgroundColor(palette.accent)
                     } else {
                         setTextColor(palette.ink)
+                    }
+                    if (clickable) {
+                        setOnClickListener {
+                            // 整句里点某个字 → 切到那一个字，进入它的单字辅码。
+                            // 字数必须与音节数对得上（整串命中的长词对不上就不切）。
+                            if (items.size == session.pending.size) {
+                                strokeSyllable = i
+                                strokeJustPicked = false
+                                strokeInput = ""
+                                resetStrokeCharSelection()
+                                lastCandidateSig = null
+                                renderCandidates()
+                            }
+                        }
                     }
                 },
             )
@@ -3782,12 +4025,20 @@ class ShuangpinImeService : InputMethodService() {
             return
         }
 
-        // 还没到最后一个字：替换预览里的字，自动前进到下一个（连续改）
-        strokeOrig = text
-        strokeBase = text
-        topCandidateText = text
-        strokeSyllable++
+        // 还没到最后一个字：**选好这一个字，先把整句显示回来**。
+        // 不自动跳到下一个字——用户要求「选好之后再全部显示注意保暖」。
+        // 要继续改下一个字，点整句里的那个字就行（预览里的字可点）。
+        //
+        // **后面的字跟着新语境重新选**：用户把「大学」改成「大雪」之后，
+        // 「史学吗」不该让他一个个再改——按新的前缀重选一遍，
+        // 直接给「是雪吗」，空格就能上屏整句。
+        val refined = refineAfterEdit(text, strokeSyllable)
+        strokeOrig = refined
+        strokeBase = refined
+        topCandidateText = refined
+        strokeJustPicked = true
         strokeInput = ""
+        resetStrokeCharSelection()
         lastCandidateSig = null
         renderCandidates()
     }
@@ -3866,13 +4117,20 @@ class ShuangpinImeService : InputMethodService() {
         localNextWords = computeLocalNextWords(text, pinyin)
         // 上下文变了，上一轮的下一词建议作废
         nextWords = emptyList()
+        // 上一轮的超级联想答案也作废（它对应的是刚才那句话）
+        answers = emptyList()
         // 上一轮的云端消歧同样作废（它对应的是刚才那串拼音）
         cloudBoost = emptyList()
         cloudBoostPinyin = null
+        sentenceFixes = emptyList()
+        sentenceFixPinyin = null
+        lastCloudSentenceKey = null
         refresh()
         if (!followUp) return
         // 云端下一词预测：上屏之后异步问一次
         requestNextWords()
+        // 超级联想：这一句是问句的话，顺手给一条能上屏的答案
+        requestAnswer()
         // 自动纠错：上屏之后问一次大模型，这段有没有错别字
         requestCorrection(text)
     }
@@ -3924,48 +4182,180 @@ class ShuangpinImeService : InputMethodService() {
     }
 
     /**
-     * 输入停下来之后，按「上文 + 当前拼音 + 候选池」问一次云端。
+     * **超级联想**：刚打完一个问句，直接给一条能上屏的简短答案。
      *
-     * 这一步是「提高输入准确率」的关键：
-     * 本地分词分不出「智慧」还是「指挥」，但**有了上文就能判断**——
-     * 上文是「智慧城市」的时候，用户敲「zhihui」多半是想接着说「智慧」，
-     * 而不是「指挥」。本地模型看不到那么长的上下文，云端看得见。
+     * 只在**明显是问句**的时候问（句末问号，或句尾带疑问词）：
+     * 每上屏一句都问一次，模型成本和候选栏噪声都受不了。
      *
-     * 云端只能**重新排序**已有候选，不能凭空造词——
-     * 用户按不出来的词进了候选栏就是bug。
+     * 触发条件是「这一句说完了」——答案要接在问题后面，
+     * 用户还在继续打字时给答案没意义。
      */
+    private fun requestAnswer() {
+        val s = settings ?: return
+        val lc = lexeme ?: return
+        if (!s.superSuggestEnabled || !lc.enabled) return
+        if (suggestionsDismissed) return
+        // 拼音还在输入 → 这句话还没说完
+        if (session.pending.isNotEmpty() || composing.isNotEmpty()) return
+        val ctx = committedText.toString().takeLast(LEXEME_CONTEXT_CHARS)
+        if (!looksLikeQuestion(ctx)) return
+        answers = emptyList()
+        lc.requestReply(
+            LexemeRequest(
+                task = LexemeTask.ANSWER,
+                text = ctx,
+                model = s.llmModel,
+                apiKey = s.llmApiKey,
+                temperature = s.llmTemperature,
+            ),
+            CHANNEL_ANSWER,
+        ) { reply ->
+            if (reply.answers.isEmpty()) return@requestReply
+            mainHandler.post {
+                // 用户收起联想 / 又打了新内容 → 晚到的答案不能塞回候选栏
+                if (suggestionsDismissed) return@post
+                if (session.pending.isNotEmpty()) return@post
+                if (committedText.toString().takeLast(LEXEME_CONTEXT_CHARS) != ctx) return@post
+                answers = reply.answers
+                renderCandidates()
+            }
+        }
+    }
+
+    /**
+     * 这一段文字是不是在提问。
+     *
+     * 两条线索：
+     * - 句末是问号（用户自己打了问号）；
+     * - 句尾 12 个字里有疑问词（用户没打问号，但语气明显在问）。
+     */
+    private fun looksLikeQuestion(text: String): Boolean {
+        val t = text.trimEnd()
+        if (t.isEmpty()) return false
+        if (t.endsWith("？") || t.endsWith("?")) return true
+        val tail = t.takeLast(12)
+        return QUESTION_WORDS.any { tail.contains(it) }
+    }
+
+    /**
+     * 输入停下来之后，按「上文 + 当前拼音 + 候选池 + 当前整句」问一次云端。
+     *
+     * 这一步是「随打随纠」的核心，**一次请求做两件事**：
+     *
+     * 1. **候选重排**（原来消歧那条路）：本地分词分不出「智慧」还是「指挥」，
+     *    但有了上文就能判断——云端只能重排已有候选，不能凭空造词。
+     * 2. **整句修正**：用户还没上屏的这串拼音，本地拼出来的一句话
+     *    可能有个同音字选错了（「注意保南」）。云端能给的正确拼法
+     *    往往**根本不在候选池里**（词库里没这个搭配），所以必须单独给一路。
+     *
+     * 合成一次请求是因为模型延迟 1~3 秒：分两次发就是两条排队，
+     * 用户早打下一个字了。
+     */
+    /**
+     * 云端诊断：写进 `rerank.log`（跟 LexemeController 同一个文件）。
+     *
+     * 有些 ROM 会过滤第三方进程的 logcat，“随打随纠没反应”会变成无头案。
+     * 客户端自己发起的请求只记「请求 / 返回」，所以这里补上“为什么没发”。
+     */
+    private fun diagCloud(msg: String) {
+        try {
+            File(filesDir, "rerank.log")
+                .appendText("${System.currentTimeMillis()} [ime] $msg\n")
+        } catch (ignored: Throwable) {
+            // 诊断失败不影响功能
+        }
+    }
+
     private fun requestCloudDisambiguation() {
         val lc = lexeme ?: return
-        if (!lc.enabled) return
+        if (!lc.enabled) {
+            diagCloud("整句: 云端未启用")
+            return
+        }
         // 用户已用退格收起联想：不要再问
-        if (suggestionsDismissed) return
+        if (suggestionsDismissed) {
+            diagCloud("整句: 联想已收起（退格后）")
+            return
+        }
         // 拼音还是半截的时候问了也没意义——至少要有一个完整的音节
-        if (session.stage != InputStage.SYLLABLE) return
+        if (session.stage != InputStage.SYLLABLE) {
+            diagCloud("整句: stage=${session.stage}，没有完整音节")
+            return
+        }
         val pinyin = session.pinyin
         if (pinyin.isEmpty()) return
-        // 候选池里带上纠错候选：用户十有八九是想打那个被纠正出来的词
-        val pool = Candidates.build(engine, session, includeCorrections = true).map { it.text }
-        if (pool.isEmpty()) return
+        // 候选池里带上纠错候选：用户十有八九是想打那个被纠正出来的词。
+        // 带上和候选栏同一份上下文（上一块上屏的拼音/文字），
+        // 否则这里拼的整句和用户看到的候选可能不是同一条。
+        val items = Candidates.build(
+            engine = engine,
+            session = session,
+            includeCorrections = true,
+            contextPinyin = lastCommitPinyin,
+            contextText = lastCommitText,
+        )
+        val pool = items.map { it.text }
+        if (pool.isEmpty()) {
+            diagCloud("整句: 候选池为空")
+            return
+        }
+        // 当前整句 = 本地拼出来的那条整句（云端的修正以它为基准）
+        val sentence = items.firstOrNull { it.kind == CandidateKind.SENTENCE }?.text
+        // 单音节 / 半句话没有语境，问了也是浪费
+        if (sentence == null || sentence.length < 2) {
+            diagCloud("整句: 没有整句候选（sentence=$sentence）")
+            return
+        }
+        // 同一批内容不重复问（退格又敲回来也不问）
+        val key = "$pinyin|${pool.joinToString("\u0001")}|$sentence"
+        if (key == lastCloudSentenceKey) {
+            diagCloud("整句: 重复请求跳过")
+            return
+        }
+        lastCloudSentenceKey = key
+        diagCloud("整句: 请求 pin=$pinyin in=$sentence 候选=${pool.size}")
         val ctx = committedText.toString().takeLast(LEXEME_CONTEXT_CHARS)
-        lc.request(
+        // 「随打随纠」开着才带整句；关掉就退化成纯消歧（不花那份 token）
+        val wantFix = settings?.sentenceCorrectEnabled == true
+        lc.requestReply(
             LexemeRequest(
+                task = if (wantFix) LexemeTask.SENTENCE else "",
                 text = ctx,
                 pinyin = pinyin,
                 candidates = pool.take(CLOUD_POOL_LIMIT),
+                // 当前整句（待纠正的那条）
+                input = if (wantFix) sentence else "",
                 model = settings?.llmModel ?: "",
                 apiKey = settings?.llmApiKey ?: "",
                 temperature = settings?.llmTemperature ?: 0.3f,
             ),
             CHANNEL_DISAMBIGUATE,
-        ) { words ->
-            if (words.isEmpty()) return@request
+        ) { reply ->
+            if (reply.isEmpty) return@requestReply
             mainHandler.post {
-                // 用户已用退格收起联想：晚到的消歧结果不能塞回来
+                // 用户已用退格收起联想：晚到的结果不能塞回来
                 if (suggestionsDismissed) return@post
-                // 已经换了输入 → 这个消歧结果作废
+                // 已经换了输入 → 这个结果作废
                 if (session.pinyin != pinyin) return@post
-                cloudBoost = words
-                cloudBoostPinyin = pinyin
+                if (reply.next.isNotEmpty()) {
+                    cloudBoost = reply.next
+                    cloudBoostPinyin = pinyin
+                }
+                // 修正整句：必须和当前整句不同、长度相当（只换字不改写）
+                val fixes = reply.corrections.filter { fix ->
+                    fix != sentence &&
+                        fix.length >= sentence.length - 2 &&
+                        fix.length <= sentence.length + 2
+                }
+                if (fixes.isNotEmpty()) {
+                    sentenceFixes = fixes
+                    sentenceFixPinyin = pinyin
+                } else {
+                    // 这一轮云端说没毛病：把上一轮的旧修正清掉，
+                    // 否则同一个拼音的旧建议会一直挂在候选栏里
+                    sentenceFixes = emptyList()
+                    sentenceFixPinyin = null
+                }
                 renderCandidates()
             }
         }
@@ -3980,7 +4370,8 @@ class ShuangpinImeService : InputMethodService() {
     /** 候选栏里现在有没有联想内容（下一词建议，或云端消歧提上来的候选）。 */
     private val hasLexeme: Boolean
         get() = nextWords.isNotEmpty() || localNextWords.isNotEmpty() ||
-            cloudBoost.isNotEmpty() || correctionFixed != null
+            cloudBoost.isNotEmpty() || sentenceFixes.isNotEmpty() || answers.isNotEmpty() ||
+            correctionFixed != null
 
     /**
      * 停掉联想。
@@ -3998,9 +4389,16 @@ class ShuangpinImeService : InputMethodService() {
         localNextWords = emptyList()
         cloudBoost = emptyList()
         cloudBoostPinyin = null
+        // 整句修正只对「这一串拼音」有效，新输入/清空一律作废
+        sentenceFixes = emptyList()
+        sentenceFixPinyin = null
+        lastCloudSentenceKey = null
+        // 超级联想的答案对应的是「上一句问话」，新一轮输入就失效
+        answers = emptyList()
         mainHandler.removeCallbacks(cloudDebounce)
         lexeme?.cancel(CHANNEL_NEXT)
         lexeme?.cancel(CHANNEL_DISAMBIGUATE)
+        lexeme?.cancel(CHANNEL_ANSWER)
     }
 
     /**
@@ -4060,6 +4458,33 @@ class ShuangpinImeService : InputMethodService() {
     }
 
     /**
+     * **附加推荐**：Emoji / 日期 / 公式。
+     *
+     * 全部是本地规则（[Extras]），0 延迟，不联网。
+     * 只在「没有正在输入的拼音」时给：选字的时候候选栏每一格都该是字，
+     * 插一颗日期进去会让空格键上屏日期而不是选中的词。
+     */
+    private fun extrasCandidates(): List<Candidate> {
+        // 用户用退格收起过联想：这一轮不再往外塞东西
+        if (suggestionsDismissed) return emptyList()
+        if (session.pending.isNotEmpty() || composing.isNotEmpty()) return emptyList()
+        val text = committedText.toString()
+        if (text.isEmpty()) return emptyList()
+        return Extras.suggest(text).map { Candidate(it.text, CandidateKind.EXTRA) }
+    }
+
+    /** 把附加推荐插到候选栏最后（下一词之后、标点之前）。 */
+    private fun insertExtras(items: List<Candidate>): List<Candidate> {
+        val extras = extrasCandidates()
+        if (extras.isEmpty()) return items
+        // 已经有一模一样的候选（比如云端下一词也给了这个日期）就不重复
+        val existing = items.mapTo(HashSet()) { it.text }
+        val fresh = extras.filter { existing.add(it.text) }
+        if (fresh.isEmpty()) return items
+        return items + fresh
+    }
+
+    /**
      * **智能标点**：根据已上屏的上下文给一个标点候选。
      *
      * 只在「没有正在输入的拼音」时给——正在选字时候选栏每一格都是字，
@@ -4085,6 +4510,19 @@ class ShuangpinImeService : InputMethodService() {
         // 云端下一词已经给了同样的标点就不重复（它也是 NEXT_WORD，点一下同样上屏）
         if (items.any { it.text == p }) return items
         return items + Candidate(p, CandidateKind.PUNCT)
+    }
+
+    /** 把超级联想的答案插到候选栏（下一词之后）。 */
+    private fun insertAnswers(items: List<Candidate>): List<Candidate> {
+        if (answers.isEmpty()) return items
+        // 正在输入拼音时候选栏每一格都该是字，不插答案
+        if (session.pending.isNotEmpty() || composing.isNotEmpty()) return items
+        val existing = items.mapTo(HashSet()) { it.text }
+        val fresh = answers
+            .filter { it.isNotBlank() && existing.add(it) }
+            .map { Candidate(it, CandidateKind.ANSWER) }
+        if (fresh.isEmpty()) return items
+        return items + fresh
     }
 
     /**
@@ -4223,6 +4661,65 @@ class ShuangpinImeService : InputMethodService() {
     }
 
     /**
+     * 把**云端随打随纠的整句修正**插到候选栏（硬信号之后）。
+     *
+     * 为什么不摆第一：空格会上屏第一候选。云端修正只是“建议”，
+     * 有错改，但错得离谱的时候不能把用户按空格的手指直接带走。
+     * 用户看得到（紫红色整句），想用就点。
+     */
+    private fun insertSentenceFixes(items: List<Candidate>): List<Candidate> {
+        if (sentenceFixes.isEmpty()) return items
+        // 拼音串已经变了：这份修正对应的是上一轮输入，不能套到这一轮
+        if (sentenceFixPinyin != session.pinyin) return items
+        val existing = items.mapTo(HashSet()) { it.text }
+        val fresh = sentenceFixes
+            .filter { it.isNotEmpty() && existing.add(it) }
+            .map { Candidate(it, CandidateKind.CORRECTION_SENTENCE) }
+        if (fresh.isEmpty()) return items
+        // 同 insertAsyncCorrections：不能压过用户自己打过的词 / 整串精确命中
+        val head = items.indexOfFirst { it.kind != CandidateKind.USER && !it.exact }
+        val at = if (head < 0) items.size else head
+        val out = ArrayList<Candidate>(items.size + fresh.size)
+        out.addAll(items.subList(0, at))
+        out.addAll(fresh)
+        out.addAll(items.subList(at, items.size))
+        return out
+    }
+
+    /**
+     * 把**本地即时语境纠错**插到候选栏。
+     *
+     * 这是「不等云端」的那条路：`ContextWords` 用封闭词表（高频词 + 24 节气）
+     * 在本地先纠「生么→什么」「大学→大雪」，耗时 < 1 ms。
+     *
+     * 插入位置跟云端修正一样：摆在硬信号（用户词 / 整串精确命中）之后、
+     * 其它候选之前。摆前面的话，用户按空格就直接把这个修正上屏了——
+     * 错的时候不能把用户的手指带走。
+     */
+    private fun insertLocalFix(items: List<Candidate>): List<Candidate> {
+        val fix = localContextFix(items) ?: return items
+        if (items.any { it.text == fix }) return items
+        val head = items.indexOfFirst { it.kind != CandidateKind.USER && !it.exact }
+        val at = if (head < 0) 0 else head
+        val out = ArrayList<Candidate>(items.size + 1)
+        out.addAll(items.subList(0, at))
+        out += Candidate(fix, CandidateKind.CORRECTION_SENTENCE)
+        out.addAll(items.subList(at, items.size))
+        return out
+    }
+
+    /** 本地即时修正的整句（没命中就 null）。 */
+    private fun localContextFix(items: List<Candidate>): String? {
+        val syllables = session.pending.map { it.syllable ?: "" }
+        if (syllables.isEmpty()) return null
+        val sentence = items.firstOrNull { it.kind == CandidateKind.SENTENCE }?.text
+            ?: session.sentence
+        if (sentence.isEmpty()) return null
+        // 语境 = 上文 + 当前整句（「节气」两个字就在当前整句里）
+        return ContextWords.fix(syllables, sentence, committedText.toString() + sentence)
+    }
+
+    /**
      * 原始字符（英文 / 数字 / 标点）上屏。
      *
      * 和中文上屏只差两点：
@@ -4334,6 +4831,25 @@ class ShuangpinImeService : InputMethodService() {
         if (list.isEmpty()) return
         for ((pinyin, word) in list) dict.learn(pinyin, word)
         scheduleUserDictFlush()
+    }
+
+    /**
+     * 把**不是用拼音打出来**的文字学进用户词库（语音 / 手点联想）。
+     *
+     * 语音、下一词、超级联想的答案都没有拼音，但可以按字表反查出每个字的读音，
+     * 拼成一串拼音。下次用户用键盘打同样的拼音，这段文字就能排到候选第一——
+     * 这就是「越用越顺」：打过/点过的句子，下次不用重新选。
+     *
+     * 只学**纯中文**（允许标点）。Emoji / 日期 / 公式 / 英文不学：
+     * 它们不是语言习惯，学进词库只会污染「拼音 → 文字」的对齐。
+     */
+    private fun learnText(text: String) {
+        val t = text.trim()
+        if (t.length < 2) return
+        if (t.any { it.code !in 0x4E00..0x9FFF && it !in "，。！？、；：,.!? \n\r" }) return
+        val pinyin = engine.pinyinOfText(t)
+        if (pinyin.length < 2) return
+        learnCommit(t, listOf(pinyin to t))
     }
 
     /**
@@ -4522,26 +5038,13 @@ class ShuangpinImeService : InputMethodService() {
                 return
             }
         }
-        // ④ 没有待上屏的拼音，但候选栏挂着云端给的「下一词」建议
-        //    → 空格上屏它（打完「智慧」再按一下空格 → 「智慧城市」）
+        // ④ 联想内容（下一词 / 答案 / 智能标点 / Emoji / 日期 / 公式 / 云端纠错）
+        //    **必须手点**，空格不替用户选。
         //
-        //    这一条以前是「不」的（怕用户想打空格结果把建议词上屏了），
-        //    但用户明确要求「联想词也上屏」——联想词就该用同一个键确认，
-        //    否则候选栏里摆着一条却按空格没反应，比误上屏更别扭。
-        //    （云端功能默认关着，不开的话这里永远走不到。）
-        if (editingSyllable == null && session.pending.isEmpty()) {
-            // 第一候选是**智能标点**：空格上屏它
-            // （候选栏里只有标点时，它是唯一一格）
-            val first = candidateItems.firstOrNull()
-            if (first != null && first.kind == CandidateKind.PUNCT) {
-                commitChip(first)
-                return
-            }
-            // 云端 / 本地联想词：空格上屏第一候选
-            if (nextWords.isNotEmpty() || localNextWords.isNotEmpty()) {
-                if (commitTopCandidate(includeNextWord = true)) return
-            }
-        }
+        // 用户明确要求：「空格上屏的是拼音打的字，联想必须手点上屏」。
+        // 以前这里会把候选栏第一条联想词/标点直接上屏——用户正在写句子时
+        // 按空格想打个空格，结果冒出个推荐词，很难受。
+        // （剪贴板不是联想，第 ③ 条已经处理了；滑选之后空格仍然有效，见第 ① 条。）
         // ⑤ 什么都没有 → 空格就是空格
         //
         // 以前空格只插空格、上屏全靠确认键，代价是「打完一段话要按两下才能上屏」。
@@ -4682,6 +5185,8 @@ class ShuangpinImeService : InputMethodService() {
         ic.commitText(text, 1)
         session.commitText(text)
         noteCommitted(text)
+        // 手点过的下一词也学：反查拼音，下次同样的拼音直接出它
+        learnText(text)
         // 下一词建议是模型给的，**没有拼音**——上下文接不上了，清掉。
         lastCommitPinyin = null
         lastCommitText = null
@@ -4838,11 +5343,84 @@ class ShuangpinImeService : InputMethodService() {
         // 流式时预编辑区里已经有半截文字，commitText 会把它们替换成最终版本
         ic.commitText(t, 1)
         noteCommitted(t)
+        // 语音文本也学：反查拼音 → 「拼音 → 这段文字」，下次用键盘打同样拼音就排第一
+        learnText(t)
         // 语音没有拼音，上下文接不上
         lastCommitPinyin = null
         lastCommitText = null
         localNextWords = emptyList()
         pushUndo(t)
+        refresh()
+        // 智能文字整理：原文已上屏，整理结果到了再替换
+        requestVoicePolish(t)
+    }
+
+    /**
+     * 请求云端「语音文字整理」。
+     *
+     * 只在**云端开着 + 设置里开了整理**的时候问。
+     * 原文长度超过 [VOICE_POLISH_MAX] 就不发：服务端会截断，
+     * 截断后的结果长度对不上原文，没法安全替换。
+     *
+     * **不阻塞上屏**：这里是上屏之后才调的，模型慢也不影响用户看到字。
+     */
+    private fun requestVoicePolish(text: String) {
+        val s = settings ?: return
+        val lc = lexeme ?: return
+        if (!s.voicePolishEnabled || !lc.enabled) return
+        if (text.length < 3 || text.length > VOICE_POLISH_MAX) return
+        voicePolishTarget = text
+        voicePolishAt = SystemClock.uptimeMillis()
+        lc.requestReply(
+            LexemeRequest(
+                task = LexemeTask.POLISH,
+                input = text,
+                model = s.llmModel,
+                apiKey = s.llmApiKey,
+                // 整理要稳：温度低一点，尽量避免模型“顺手创作”
+                temperature = 0.2f,
+            ),
+            CHANNEL_POLISH,
+        ) { reply ->
+            val polished = reply.next.firstOrNull()?.trim() ?: return@requestReply
+            if (polished.isEmpty()) return@requestReply
+            mainHandler.post { applyVoicePolish(text, polished) }
+        }
+    }
+
+    /**
+     * 把整理结果替换到宿主里（只动**刚上屏的那一段语音**）。
+     *
+     * 守卫全部满足才替换，任何一条不满足就**丢弃**——
+     * 用户已经继续打字 / 已经退格 / 换了输入框的时候，
+     * 拿旧结果去改文字比不整理更糟。
+     */
+    private fun applyVoicePolish(target: String, polished: String) {
+        if (polished == target) return
+        if (voicePolishTarget != target) return
+        // 用户已经开始新一轮输入：这段文字已经“过去了”
+        if (session.pending.isNotEmpty() || composing.isNotEmpty()) return
+        // 超过替换窗口（模型偶尔会 10 秒以上）
+        if (SystemClock.uptimeMillis() - voicePolishAt > VOICE_POLISH_WINDOW_MS) return
+        // 这段已经不是最后上屏的内容（用户打了新东西 / 删了东西）
+        if (!committedText.toString().endsWith(target)) return
+        val ic = currentInputConnection ?: return
+        // 改写了宿主里的文字 = 一次「上屏」，剪贴板候选收起来
+        dismissClipboard()
+        ic.deleteSurroundingText(target.length, 0)
+        ic.commitText(polished, 1)
+        // 记账里的那一块也要换掉（长度可能变了，不换会让上滑退格删错）
+        val cur = committedText.toString()
+        if (cur.endsWith(target)) {
+            committedText.setLength(cur.length - target.length)
+            committedText.append(polished)
+            replaceLastCommittedUnit(target, polished)
+        }
+        voicePolishTarget = null
+        // 整理后的文字也学：它比原文更接近用户真正想写的
+        learnText(polished)
+        // 原文变短了，原来的下一词建议不再适用
+        localNextWords = emptyList()
         refresh()
     }
 
@@ -4984,6 +5562,17 @@ class ShuangpinImeService : InputMethodService() {
         if (suggestionsDismissed) return
         if (text.length < MIN_CORRECT_CHARS) return
         if (text.any { it.code !in 0x4E00..0x9FFF }) return   // 含英文/数字的不纠
+
+        // **先查本地纠错记忆**：用户上一次接受过的改写，这次直接复用。
+        // 不用等模型——命中就是 0 延迟，这也是「记住用户手动修改」的落点。
+        val remembered = correctionMemory?.apply(text)
+        if (!remembered.isNullOrEmpty() && remembered != text) {
+            correctionTarget = text
+            correctionFixed = remembered
+            if (s.correctAutoApply) applyCorrection() else renderCandidates()
+            return
+        }
+
         // 上文 = 刚才那段之前的内容
         val before = committedText.toString()
             .removeSuffix(text)
@@ -5021,6 +5610,12 @@ class ShuangpinImeService : InputMethodService() {
         val target = correctionTarget ?: return
         val fixed = correctionFixed ?: return
         val ic = currentInputConnection ?: return
+        // **学下来**：几字换几字的片段记进纠错记忆。
+        // 下次同样片段出现，本地直接命中，不用再等模型（见 requestCorrection）。
+        // 长度不同的改动不记——那说明模型改写了句子，本身就不该接受。
+        for ((wrong, right) in CorrectionMemory.diff(target, fixed)) {
+            correctionMemory?.record(wrong, right)
+        }
         // 改写了宿主里的文字 = 一次「上屏」，剪贴板候选收起来
         dismissClipboard()
         ic.deleteSurroundingText(target.length, 0)
@@ -5319,6 +5914,9 @@ class ShuangpinImeService : InputMethodService() {
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
     companion object {
+        /** 纠错记忆的文件名（格式：`错\t对`，跟引擎层一致）。 */
+        private const val CORRECTION_MEMORY_FILE = "correction_memory.tsv"
+
         /**
          * 当前运行的输入法服务实例。
          *
@@ -5538,6 +6136,34 @@ class ShuangpinImeService : InputMethodService() {
         /** 云端请求的通道：整句纠错。 */
         const val CHANNEL_CORRECT = "correct"
 
+        /** 云端请求的通道：超级联想（疑问句 → 简短答案）。 */
+        const val CHANNEL_ANSWER = "answer"
+
+        /** 云端请求的通道：语音文字整理。 */
+        const val CHANNEL_POLISH = "polish"
+
+        /**
+         * 超级联想要不要问——**只在明显是问句时**。
+         *
+         * 「怎么」很宽（「我知道了怎么做」也会命中），但答案只是候选，
+         * 用户不点就不会上屏，宽容一点可以接受。
+         */
+        private val QUESTION_WORDS = listOf(
+            "是什么", "什么意思", "为什么", "怎么办", "怎么", "如何",
+            "多少", "谁", "哪", "能不能", "可不可以", "是不是", "多久",
+        )
+
+        /** 语音整理最多处理多少个字（服务端按 200 截断）。 */
+        const val VOICE_POLISH_MAX = 200
+
+        /**
+         * 整理结果多久之内允许替换。
+         *
+         * 超过这个窗口说明用户已经往前做了别的事，
+         * 再去改那一段就是在动**不是刚输入**的内容。
+         */
+        const val VOICE_POLISH_WINDOW_MS = 10_000L
+
         /**
          * 少于这么几个字不送去纠错。
          *
@@ -5562,7 +6188,7 @@ class ShuangpinImeService : InputMethodService() {
          * 一句话问三四次，模型调用白烧，还互相作废。
          * 500 ms 大致是「用户停下来看候选了」，这时候问才有意义。
          */
-        const val CLOUD_DEBOUNCE_MS = 500L
+        const val CLOUD_DEBOUNCE_MS = 300L
 
         /**
          * 发给云端的候选池上限。

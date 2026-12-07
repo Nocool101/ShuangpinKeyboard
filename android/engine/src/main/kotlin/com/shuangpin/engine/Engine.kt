@@ -285,6 +285,19 @@ enum class CandidateKind {
     CORRECTION_TEXT,
 
     /**
+     * **输入过程中的整句修正**（云端）。
+     *
+     * 用户还在打拼音、这一串还没上屏，大模型结合上文发现
+     * 「当前整句」里有同音字选错了（「注意保南」→「注意保暖」），
+     * 就把改正版摆进候选栏。
+     *
+     * 和 [CORRECTION_TEXT] 的区别：
+     * - `CORRECTION_TEXT`：**已上屏**的文字有错，点了要删掉重写；
+     * - `CORRECTION_SENTENCE`：**还没上屏**的拼音缓冲，点了直接整句上屏。
+     */
+    CORRECTION_SENTENCE,
+
+    /**
      * **智能标点**：根据已上屏的上下文挑出来的那个标点（「你是谁」→「？」）。
      *
      * 不是词，也不是候选句子——它就是**一下能上屏的标点**。
@@ -320,6 +333,23 @@ enum class CandidateKind {
      * 样式上跟别的候选区分开，用户一眼知道「这是剪贴板，不是候选」。
      */
     CLIPBOARD,
+
+    /**
+     * **附加推荐**：Emoji / 日期 / 公式。
+     *
+     * 不是词候选：用户没在打拼音，而是上文需要一点「顺手能上屏」的东西。
+     * 全部由本地规则算（见 [Extras]），0 延迟。点一下整条上屏。
+     */
+    EXTRA,
+
+    /**
+     * **超级联想的答案 / 解释**。
+     *
+     * 用户刚打完一个问句（「大整数分解是什么意思」），大模型给一条
+     * 能直接上屏的简短答案。它不是词候选，也不是整句纠错——
+     * 单独一类，样式上标一个 💡，用户一眼知道「这是答案，不是候选」。
+     */
+    ANSWER,
 }
 
 /**
@@ -1037,6 +1067,41 @@ class PinyinEngine(
 
     /** 音节的候选字（按频率降序）。 */
     fun candidateChars(syllable: String): String = dictionary.charsOf(syllable)
+
+    /**
+     * 字 → 首选音节（懒加载，只给「学习」用，不参与候选）。
+     *
+     * 多音字先撞到哪个音节就看 `chars` 的遍历顺序，够用就行。
+     */
+    private val charSyllableMap: Map<String, String> by lazy {
+        val out = HashMap<String, String>(8192)
+        for ((syl, cands) in dictionary.chars) {
+            for (c in cands) {
+                if (c.text.length == 1 && !out.containsKey(c.text)) out[c.text] = syl
+            }
+        }
+        out
+    }
+
+    /**
+     * 一段中文 → 拼音串（字表里没有的字跳过）。
+     *
+     * 语音、手点联想这些**不是用拼音打出来**的文字，要学进用户词库
+     * 就得先反查出拼音。只用于学习：多音字取到哪个音不重要，
+     * 重要的是下次用户用键盘打同一串拼音时这段文字能排到前面。
+     */
+    fun pinyinOfText(text: String): String {
+        if (text.isEmpty()) return ""
+        val sb = StringBuilder(text.length * 2)
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val ch = String(Character.toChars(cp))
+            charSyllableMap[ch]?.let { sb.append(it) }
+            i += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
 
     /**
      * 音节的候选字，**一个汉字一个元素**。

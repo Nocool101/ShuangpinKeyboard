@@ -323,6 +323,16 @@ object MiniJson {
         fun long(key: String): Long = (map[key] as Number).toLong()
         fun stringList(key: String): List<String> = (map[key] as List<*>).map { it as String }
 
+        /**
+         * 取字符串数组；没有 / 类型不对 / 里面有非字符串项 → 空列表。
+         *
+         * 跟 [stringList] 的差别是**不抛异常**：新协议里
+         * `corrections` / `answers` 都是可选的，模型只给了 `next`
+         * 的时候不能因为缺字段就把整个回复当失败。
+         */
+        fun strings(key: String): List<String> =
+            (map[key] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+
         /** 取字符串；没有或类型不对就是 null。 */
         fun string(key: String): String? = map[key] as? String
 

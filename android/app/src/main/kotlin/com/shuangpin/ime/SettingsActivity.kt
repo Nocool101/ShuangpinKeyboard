@@ -441,69 +441,44 @@ class SettingsActivity : Activity() {
         )
 
         root.addView(
-            TextView(this).apply {
-                text = "连接方式"
-                textSize = 14f
-                setTextColor(Color.parseColor("#5B6472"))
-                setPadding(0, dp(8), 0, 0)
-            }
-        )
-        val group = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-        }
-        val serviceRadio = RadioButton(this).apply {
-            text = "自建服务"
-            isChecked = settings.llmProtocol == ImeSettings.PROTOCOL_SERVICE
-        }
-        val openAiRadio = RadioButton(this).apply {
-            text = "直连厂商"
-            isChecked = settings.llmProtocol == ImeSettings.PROTOCOL_OPENAI
-        }
-        val anthropicRadio = RadioButton(this).apply {
-            text = "直连(Anthropic)"
-            isChecked = settings.llmProtocol == ImeSettings.PROTOCOL_ANTHROPIC
-        }
-        group.addView(serviceRadio)
-        group.addView(openAiRadio)
-        group.addView(anthropicRadio)
-        group.setOnCheckedChangeListener { _, id ->
-            settings.llmProtocol = when (id) {
-                openAiRadio.id -> ImeSettings.PROTOCOL_OPENAI
-                anthropicRadio.id -> ImeSettings.PROTOCOL_ANTHROPIC
-                else -> ImeSettings.PROTOCOL_SERVICE
-            }
-        }
-        root.addView(group)
-
-        root.addView(
             hint(
-                "自建服务：填 tools/lexeme_server.mjs 的地址（如 http://192.168.x.x:8787），" +
-                    "模型和 key 都在服务端，APP 里不存 key。\n" +
-                    "直连厂商（OpenAI 兼容）：地址填到 /v1 为止，" +
-                    "如 https://api.minimax.cn/v1（会请求 /v1/chat/completions）。\n" +
-                    "直连厂商（Anthropic 兼容）：地址填到 /anthropic 为止，" +
-                    "如 https://api.minimax.cn/anthropic（会请求 /anthropic/v1/messages）。\n" +
-                    "模型名和 key 填下面两栏，key 只存在这台手机上。"
+                "**协议自动识别**（不用选）：按地址猜，猜错了会自动换一种重试一次。\n" +
+                    "含 /anthropic /api/plan /v1/messages → Anthropic 兼容，自动追加 /v1/messages；\n" +
+                    "http://… / :8787 / /lexeme → 自建联想服务（tools/lexeme_server.mjs）；\n" +
+                    "其余 → OpenAI 兼容，自动追加 /chat/completions。\n" +
+                    "模型名和 API Key 自由填，不限厂商；key 只存在这台手机上。"
             )
         )
 
         val endpoint = textRow(
             root,
-            "服务地址",
+            "服务地址（base）",
             settings.llmEndpoint,
-            "自建服务：http://192.168.x.x:8787 ｜ 直连：https://api.x.com/v1",
+            "OpenAI 兼容：…/v1 ｜ Anthropic 兼容：…/（base）｜ 自建：http://192.168.x.x:8787",
         ).also { cloudEndpoint = it }
-        val model = textRow(root, "模型名", settings.llmModel, "留空 = 用服务端自己配的那个")
-            .also { cloudModel = it }
+        val model = textRow(
+            root,
+            "模型名",
+            settings.llmModel,
+            "任意厂商的模型名；留空 = 用服务端自己配的",
+        ).also { cloudModel = it }
         val apiKey = textRow(
             root,
             "API Key",
             settings.llmApiKey,
-            "只有「直连厂商」才需要",
+            "OpenAI / Anthropic 兼容时填；自建服务留空",
             password = true,
         ).also { cloudApiKey = it }
         val temperature = textRow(root, "温度", settings.llmTemperature.toString(), "0.3")
             .also { cloudTemperature = it }
+
+        root.addView(
+            switchRow(
+                "超级联想（疑问句给答案）",
+                "刚打完一个问句（「……是什么意思」）时，在候选栏给一条能直接上屏的简短答案",
+                settings.superSuggestEnabled,
+            ) { settings.superSuggestEnabled = it }
+        )
 
         root.addView(
             Button(this).apply {
@@ -547,33 +522,16 @@ class SettingsActivity : Activity() {
             ) { settings.asrStreaming = it }
         )
 
-        // 老配置是按地址猜上传方式的。地址是 MiniMax 的 speech_to_text 时，
-        // 说明它本来就该走 multipart —— 直接归位，省得用户再填一遍。
-        if (settings.asrProtocol == AsrProtocol.PROTOCOL_AUTO &&
-            settings.asrEndpoint.contains("speech_to_text")
-        ) {
-            settings.asrProtocol = AsrProtocol.PROTOCOL_MULTIPART
-        }
-
         root.addView(
-            TextView(this).apply {
-                text = "识别服务商"
-                textSize = 14f
-                setTextColor(Color.parseColor("#5B6472"))
-                setPadding(0, dp(10), 0, 0)
-            }
+            switchRow(
+                "智能文字整理",
+                "转写后去口水词（嗯/呃/那个）、合并重复、处理改口、补标点。\n" +
+                    "原文会先上屏，整理结果到了再替换；拿不到就保留原文。走上面「云端大模型」。",
+                settings.voicePolishEnabled,
+            ) { settings.voicePolishEnabled = it }
         )
-        root.addView(hint(ASR_PRESET_HINT))
 
-        val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        val radios = ASR_PRESETS.map { preset ->
-            RadioButton(this).apply {
-                text = preset.label
-                isChecked = preset.protocol == settings.asrProtocol
-                tag = preset
-            }.also { group.addView(it) }
-        }
-        root.addView(group)
+        root.addView(hint(ASR_PRESET_HINT))
 
         val endpoint = textRow(
             root,
@@ -581,11 +539,11 @@ class SettingsActivity : Activity() {
             settings.asrEndpoint,
             "https://…/v1/audio/transcriptions",
         ).also { asrEndpoint = it }
-        val model = textRow(root, "识别模型名", settings.asrModel, "例如 whisper-1 / paraformer / doubao-seed-asr-2.0")
+        val model = textRow(root, "识别模型名", settings.asrModel, "任意厂商的模型名（whisper-1 / paraformer / doubao-seed-asr-2.0…）")
             .also { asrModel = it }
         val resourceId = textRow(
             root,
-            "资源 ID（火山专用，别的服务商不用改）",
+            "资源 ID（仅 WebSocket 兼容协议需要）",
             settings.asrResourceId.ifBlank { VolcAsrProtocol.RESOURCE_ID },
             VolcAsrProtocol.RESOURCE_ID,
         ).also { asrResourceId = it }
@@ -593,28 +551,6 @@ class SettingsActivity : Activity() {
             .also { asrApiKey = it }
         val language = textRow(root, "语言", settings.asrLanguage, "zh")
             .also { asrLanguage = it }
-
-        // 换服务商：地址和模型名跟着换成对应的默认值。
-        // 只在「当前值还是空白或某个预设的默认值」时才改——
-        // 用户自己填的地址不能被覆盖掉。
-        group.setOnCheckedChangeListener { _, id ->
-            val preset = radios.firstOrNull { it.id == id }?.tag as? AsrPreset ?: return@setOnCheckedChangeListener
-            settings.asrProtocol = preset.protocol
-            val cur = settings.asrEndpoint
-            if (cur.isBlank() || ASR_PRESETS.any { it.endpoint == cur }) {
-                settings.asrEndpoint = preset.endpoint
-                settings.asrModel = preset.model
-                endpoint.setText(preset.endpoint)
-                model.setText(preset.model)
-            }
-            // 语言跟着预设走：火山要 zh-CN（留空也行），OpenAI 兼容那边习惯 zh。
-            // 用户自己填过的其他语种不动。
-            val curLang = settings.asrLanguage
-            if (curLang.isBlank() || ASR_PRESETS.any { it.language == curLang }) {
-                settings.asrLanguage = preset.language
-                language.setText(preset.language)
-            }
-        }
 
         root.addView(
             Button(this).apply {
@@ -663,8 +599,9 @@ class SettingsActivity : Activity() {
             // 自检走一次性的那条链路（不管流式开关开没开）
             streaming = false,
         )
+        val useVolc = AsrProtocol.isWebSocket(cfg.protocol, cfg.endpoint)
         if (!cfg.isUsable) {
-            val why = if (cfg.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+            val why = if (useVolc) {
                 "先填识别接口地址和 Agent Plan 的专属 API Key"
             } else {
                 "先填识别接口地址"
@@ -676,7 +613,7 @@ class SettingsActivity : Activity() {
         val onDone: (String?) -> Unit = { error ->
             runOnUiThread {
                 if (error == null) {
-                    val what = if (cfg.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+                    val what = if (useVolc) {
                         "连接正常：端点、key、资源 ID 都对（静音没出字是正常的）"
                     } else {
                         "连接正常：地址、key、模型名都对"
@@ -687,7 +624,7 @@ class SettingsActivity : Activity() {
                 }
             }
         }
-        if (cfg.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+        if (useVolc) {
             VolcAsrEngine(cfg, onResult = { }).testConnection(onDone)
         } else {
             HttpAsrEngine(cfg) { }.testConnection(onDone)
@@ -703,6 +640,14 @@ class SettingsActivity : Activity() {
                 "上屏后交给大模型挑错别字（比如「我系广东人」→「我是广东人」）",
                 settings.correctEnabled,
             ) { settings.correctEnabled = it }
+        )
+        root.addView(
+            switchRow(
+                "随打随纠（输入中检查整句）",
+                "拼音还没上屏时，结合上文检查同音错字，候选栏给出改正的整句（紫红色）。\n" +
+                    "关掉后仍做「按上文消歧」，只是不再要整句修正。",
+                settings.sentenceCorrectEnabled,
+            ) { settings.sentenceCorrectEnabled = it }
         )
         root.addView(
             switchRow(
@@ -1260,52 +1205,13 @@ class SettingsActivity : Activity() {
         private const val SCOPE_CONFIG = "config"
         private const val SCOPE_USERDICT = "userdict"
 
-        /**
-         * 语音识别的服务商预设。
-         *
-         * @param protocol 上传方式（`multipart` / `json` / `auto`）
-         * @param endpoint 选它时自动填的地址；空 = 让用户自己填
-         * @param model 选它时自动填的模型名
-         */
-        data class AsrPreset(
-            val label: String,
-            val protocol: String,
-            val endpoint: String,
-            val model: String,
-            val language: String = "zh",
-        )
-
-        /**
-         * 预设。
-         *
-         * **MiniMax 必须单独列出来**：它的形状跟 OpenAI 一样（multipart），
-         * 只是路径是 `/v1/speech_to_text` 而不是 `/v1/audio/transcriptions`。
-         * 靠地址猜协议会把 MiniMax 判成 JSON 模式，对方直接回 400。
-         *
-         * **火山必须单独列出来**：它根本没有 HTTP 接口，是 WebSocket + 二进制帧，
-         * 而且鉴权头、资源 ID 都跟 HTTP 那几家不同（见 VolcAsrProtocol）。
-         */
-        private val ASR_PRESETS = listOf(
-            AsrPreset("OpenAI 兼容（…/v1/audio/transcriptions）", AsrProtocol.PROTOCOL_AUTO, "", ""),
-            AsrPreset("MiniMax（api.minimax.cn/v1/speech_to_text）", AsrProtocol.PROTOCOL_MULTIPART,
-                "https://api.minimax.cn/v1/speech_to_text", "asr-1.0"),
-            AsrPreset(
-                "火山方舟 Agent Plan（WebSocket）",
-                AsrProtocol.PROTOCOL_VOLC_WS,
-                VolcAsrProtocol.DEFAULT_ENDPOINT,
-                "doubao-seed-asr-2.0",
-                "zh-CN",
-            ),
-            AsrPreset("通用 JSON（base64 + sample_rate）", AsrProtocol.PROTOCOL_JSON, "", ""),
-        )
-
         private const val ASR_PRESET_HINT =
-            "语音识别用的是另一个接口，不是上面那个大模型地址。填错地址对方会回 404：\n" +
-                "· OpenAI 兼容：https://…/v1/audio/transcriptions\n" +
-                "· MiniMax：https://api.minimax.cn/v1/speech_to_text（模型 asr-1.0）\n" +
-                "· 火山方舟 Agent Plan：wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream\n" +
-                "  key 用 Agent Plan 的专属 key（ark-…），资源 ID 填 volc.seedasr.sauc.duration；" +
-                "语音模型要先在控制台把抵扣打开\n" +
-                "  地址里写 nostream 就行：打开「边说边出字」时引擎会自动换成 async"
+            "**协议自动识别**（不用选）：\n" +
+                "· wss:// → WebSocket（兼容火山方舟音频协议，资源 ID 填 volc.seedasr.sauc.duration）\n" +
+                "· 含 audio/transcriptions 或 speech_to_text → multipart（OpenAI 兼容）\n" +
+                "· 其余 → 自定义 JSON（base64 + sample_rate）\n" +
+                "地址、模型名、API Key 全部自由填，不限厂商。\n" +
+                "ASR 本身没有 Anthropic 标准接口；语音整理（去口水词 / 断句 / 改口）走上面\n" +
+                "「云端大模型」的配置，OpenAI / Anthropic 两种协议都支持。"
     }
 }

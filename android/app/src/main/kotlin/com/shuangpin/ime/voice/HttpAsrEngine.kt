@@ -268,5 +268,5 @@ data class AsrConfig(
     val isUsable: Boolean
         get() = endpoint.isNotBlank() &&
             // 火山没有 key 会在握手阶段被拒，提前告诉用户比等 401 强
-            (protocol != AsrProtocol.PROTOCOL_VOLC_WS || apiKey.isNotBlank())
+            (!AsrProtocol.isWebSocket(protocol, endpoint) || apiKey.isNotBlank())
 }

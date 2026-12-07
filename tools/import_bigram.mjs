@@ -15,7 +15,7 @@
 //            - 低 8 位 (bits 0..7)：量化对数得分 (1..255)
 //
 // 用法：
-//   node --max-old-space-size=4096 tools/import_bigram.mjs --gram D:\tmp\ime-analysis\zh-hans-t-essay-bgw.gram
+//   node --max-old-space-size=4096 tools/import_bigram.mjs --gram <下载目录>\zh-hans-t-essay-bgw.gram
 // ============================================================
 import fs from 'node:fs';
 import path from 'node:path';

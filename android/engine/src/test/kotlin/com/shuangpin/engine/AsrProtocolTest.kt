@@ -1,6 +1,7 @@
 package com.shuangpin.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -127,13 +128,32 @@ class AsrProtocolTest {
                 "https://api.minimax.cn/v1/speech_to_text",
             ),
         )
-        // auto 模式下它确实会被猜错——这正是要显式指定服务商的理由
+        // auto 模式现在也能认出 /speech_to_text（MiniMax 那类地址），
+        // 用户不用再手动选协议。
         assertEquals(
-            AsrProtocol.Upload.JSON,
+            AsrProtocol.Upload.MULTIPART,
             AsrProtocol.uploadFor(
                 AsrProtocol.PROTOCOL_AUTO,
                 "https://api.minimax.cn/v1/speech_to_text",
             ),
+        )
+    }
+
+    @Test
+    fun `自动识别时 wss 地址必须走 WebSocket`() {
+        // 用户实测：设置页「测试语音识别接口」报 `unknown protocol: wss`——
+        // 测试页只看 protocol==volc-ws，auto 时把 wss 地址丢给了 HTTP 引擎。
+        assertTrue(
+            AsrProtocol.isWebSocket(AsrProtocol.PROTOCOL_AUTO, "wss://openspeech.bytedance.com/x"),
+        )
+        assertFalse(
+            AsrProtocol.isWebSocket(AsrProtocol.PROTOCOL_AUTO, "https://api.openai.com/v1/audio/transcriptions"),
+        )
+        assertTrue(
+            AsrProtocol.isWebSocket(AsrProtocol.PROTOCOL_VOLC_WS, "https://whatever"),
+        )
+        assertFalse(
+            AsrProtocol.isWebSocket(AsrProtocol.PROTOCOL_JSON, "wss://x"),
         )
     }
 

@@ -35,6 +35,48 @@ class EngineGoldenTest {
     // ---------------------------------------------------------------
 
     @Test
+    fun `语音文本能反查拼音`() {
+        // 「越用越顺」：语音/手点联想没有拼音，要靠字表反查出来才能学进用户词库。
+        assertEquals("nihao", xiaohe.pinyinOfText("你好"))
+        val p = xiaohe.pinyinOfText("大雪是什么节气")
+        assertTrue("应该能拼出拼音，实际=$p", p.isNotEmpty())
+        assertTrue("拼音里应该有 da/xue，实际=$p", p.contains("da") && p.contains("xue"))
+    }
+
+    @Test
+    fun `辅码改字后逐字重选能给出是雪吗`() {
+        // 「大学史学吗」→ 用户把「学」改成「雪」→ 后面的音节要重选：
+        // shi 默认「是」、xue 刚学过的「雪」、ma 默认「吗」→「大雪是雪吗」
+        assertEquals("是", xiaohe.candidateCharList("shi").first())
+        assertEquals("吗", xiaohe.candidateCharList("ma").first())
+
+        val old = xiaohe.charPreference
+        try {
+            val pref = object : CharPreference {
+                private val m = HashMap<String, MutableList<String>>()
+                override fun learn(syllable: String, ch: String) {
+                    val list = m.getOrPut(syllable) { mutableListOf() }
+                    list.remove(ch)
+                    list.add(0, ch)
+                }
+                override fun lookup(syllable: String): List<String> = m[syllable].orEmpty().toList()
+                override val size: Int get() = m.size
+                override fun all(): List<CharEntry> = emptyList()
+                override fun clear() = m.clear()
+            }
+            pref.learn("xue", "雪")
+            xiaohe.charPreference = pref
+            assertEquals(
+                "刚改的「雪」应该排在 xue 的第一个",
+                "雪",
+                xiaohe.candidateCharListPreferred("xue").first(),
+            )
+        } finally {
+            xiaohe.charPreference = old
+        }
+    }
+
+    @Test
     fun `编码正确性`() {
         val cases = listOf(
             "bai" to "bd",

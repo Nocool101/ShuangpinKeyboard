@@ -1,6 +1,7 @@
 package com.shuangpin.ime
 
 import android.content.Context
+import com.shuangpin.engine.LexemeReply
 import com.shuangpin.engine.LexemeRequest
 
 /**
@@ -53,7 +54,7 @@ class LexemeController(private val context: Context) {
         if (!enabled) return
         if (req.isEmpty) return
         // 同样的问题不问第二遍
-        val key = req.text + "|" + req.pinyin + "|" + req.input + "|" +
+        val key = req.task + "|" + req.text + "|" + req.pinyin + "|" + req.input + "|" +
             req.candidates.joinToString(",") + "|" + req.model
         if (key == keys[channel]) return
         keys[channel] = key
@@ -78,6 +79,44 @@ class LexemeController(private val context: Context) {
     }
 
     /**
+     * 请求**完整回复**（next + corrections + answers）。
+     *
+     * 竞态/去重规则跟 [request] 一样：同一通道只认最新一次，
+     * 过期的结果一律丢弃。
+     *
+     * @param onResult 完整回复；失败 / 过期时给空回复（不是 null，
+     *                 调用方统一用 `isEmpty` 判）
+     */
+    fun requestReply(req: LexemeRequest, channel: String, onResult: (LexemeReply) -> Unit) {
+        if (!enabled) return
+        if (req.isEmpty) return
+        val key = req.task + "|" + req.text + "|" + req.pinyin + "|" + req.input + "|" +
+            req.candidates.joinToString(",") + "|" + req.model
+        if (key == keys[channel]) return
+        keys[channel] = key
+
+        val c = clientFor(channel)
+        val myToken = (tokens[channel] ?: 0) + 1
+        tokens[channel] = myToken
+        diag(
+            "请求[$channel/${req.task}] ctx=[${req.text}] pin=[${req.pinyin}] in=[${req.input}] " +
+                "候选=${req.candidates.size} model=[${req.model}] endpoint=$endpoint"
+        )
+        c.requestReply(req) { reply ->
+            if (myToken != tokens[channel]) {
+                diag("丢弃过期结果[$channel]")
+                onResult(LexemeReply())
+                return@requestReply
+            }
+            diag(
+                "返回[$channel] next=${reply?.next?.size ?: 0} " +
+                    "corr=${reply?.corrections?.size ?: 0} ans=${reply?.answers?.size ?: 0}"
+            )
+            onResult(reply ?: LexemeReply())
+        }
+    }
+
+    /**
      * 停掉某个通道的在途请求。
      *
      * 用户按退格清掉候选栏里的联想时调用——
@@ -86,7 +125,8 @@ class LexemeController(private val context: Context) {
     fun cancel(channel: String) {
         tokens[channel] = (tokens[channel] ?: 0) + 1
         keys.remove(channel)
-        diag("已取消在途请求[$channel]")
+        // 不进 rerank.log：每按一个键都会走这里，会把真正的「请求/返回」淹掉
+        android.util.Log.d("ShuangpinIME", "已取消在途请求[$channel]")
     }
 
     /** 停掉所有通道。 */

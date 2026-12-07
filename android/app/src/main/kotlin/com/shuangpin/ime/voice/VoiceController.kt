@@ -90,7 +90,9 @@ class VoiceController(
         val onEnginePartial: (String) -> Unit = { partial ->
             main.post { onPartial(partial) }
         }
-        val e: AsrEngine = if (config.protocol == AsrProtocol.PROTOCOL_VOLC_WS) {
+        // 自动识别：wss:// 走火山 WS 协议，其余交给 HTTP 引擎按地址判断。
+        val useVolc = AsrProtocol.isWebSocket(config.protocol, config.endpoint)
+        val e: AsrEngine = if (useVolc) {
             VolcAsrEngine(config, onResult, onEnginePartial)
         } else {
             HttpAsrEngine(config, onResult)

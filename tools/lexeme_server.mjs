@@ -32,7 +32,9 @@
  *
  * ## 后端
  *
- *   LEXEME_BACKEND=minimax   默认。MiniMax（Anthropic 兼容协议），
+ *   LEXEME_BACKEND=ark      默认。火山方舟 Agent Plan（Anthropic 兼容），
+ *                             key 取自 ARK_API_KEY 或工作区的 "火山方舟 key.txt"
+ *   LEXEME_BACKEND=minimax  MiniMax（Anthropic 兼容协议），
  *                             key 取自 MINIMAX_API_KEY 或工作区的 "MiniMax key.txt"
  *   LEXEME_BACKEND=stepfun   阶跃星辰（OpenAI 兼容），key 取自 STEPFUN_API_KEY
  *   LEXEME_BACKEND=openai    任意 OpenAI 兼容端点：
@@ -55,7 +57,7 @@ const WORKSPACE = dirname(HERE);
 const args = process.argv.slice(2);
 const portArg = args.indexOf('--port');
 const PORT = portArg >= 0 ? Number(args[portArg + 1]) : 8787;
-const BACKEND = process.env.LEXEME_BACKEND || 'minimax';
+const BACKEND = process.env.LEXEME_BACKEND || 'ark';
 
 // ---------------------------------------------------------------- 提示词
 
@@ -91,11 +93,13 @@ const SYSTEM_NEXT = [
   '用户刚打完一段中文上文，你要预测他**接下来会接着打的那一段**。',
   '规则：',
   '1. 给 1~3 个候选，按可能性从高到低；',
-  '2. 每个候选是 2~6 个汉字的**词或短句**，不要单字、不要解释；',
+  '2. 每个候选是 2~16 个汉字的**词、短句或整句**，不要单字、不要解释；',
+  '   上文是一句话的开头时，可以直接给**完整的下半句**——',
+  '   十几字的长句比三个词有用得多，用户挑一条就上屏了；',
   '3. **如果上文明显是一句话的结尾**（语气已经问完 / 感叹完 / 说完了），',
   '   允许直接给**一个标点**作为候选（「？」「！」「，」「。」中最合适的那个）——',
   '   用户打完一句话最常做的一件事就是打标点；',
-  '4. **如果上文是古诗名句、成语、俗语的后半句，必须给出它的下半句**——',,
+  '4. **如果上文是古诗名句、成语、俗语的后半句，必须给出它的下半句**——',
   '   这一条优先级最高：宁可只给一句对的，也不要给三句不相干的。',
   '   例如上文「仙人抚我顶」（李白），下半句是「结发受长生」；',
   '5. 否则给最自然的接续短语（例如上文「今天天气」→「真不错」）；',
@@ -115,6 +119,54 @@ const SYSTEM_CORRECT = [
   '3. 不要改写用户的表达方式，不要加词删词，只换字；',
   '4. 拿不准就原样返回；',
   '5. 只输出 JSON，形如 {"next":["改正后的整段文字"]}；没有错别字就输出 {"next":[]}。',
+].join('\n');
+
+/** 整句随打随纠：一次请求同时做候选调序 + 整句修正。 */
+const SYSTEM_SENTENCE = [
+  '你是一个中文输入法的「随打随纠」引擎。',
+  '用户正在用双拼输入一行中文，`当前整句`是本地引擎根据这串拼音拼出来的一句话，',
+  '`候选`是本地引擎按拼音、词库、常见搭配给出的候选池。',
+  '请同时做两件事：',
+  'A. 结合上文，把候选池里的候选按可能性重排（**只能从候选里挑，不要发明新词**）；',
+  'B. 检查当前整句里有没有**同音字 / 近音词选错**；有就给出改正后的整句。',
+  '规则：',
+  '1. 重排最多 3 个，优先选与整句语境搭配的那个（比如「……节气」应配「大雪」而不是「大学」）；看不出就空数组；',
+  '2. 改正只在**确实是错字**时给（例如「保南」→「保暖」、「我系」→「我是」）；',
+  '3. 改正只能**逐字换同音/近音字**，必须保持语义、长度基本一致，',
+  '   不要增删词、不要改写表达方式、不要补标点；',
+  '4. **整句语境优先**：某个词的选字在整句里明显说不通时，要改成语境正确的同音词。',
+  '   例如「大学是什么节气」→「大雪是什么节气」（节气里只有「大雪」）、',
+  '   「注意保南」→「注意保暖」、「我系广东人」→「我是广东人」；',
+  '5. 拿不准就不给改正（空数组）——宁可漏纠，不能改错；',
+  '6. 只输出 JSON：{"next":["候选1"],"corrections":["改正后的整句"]}，不要任何多余文字。',
+].join('\n');
+
+/** 超级联想：疑问句 → 简短答案。 */
+const SYSTEM_ANSWER = [
+  '你是一个中文输入法的「超级联想」引擎。',
+  '用户刚输入了一个问题、或一句明显没说完的话。',
+  '请给 1~2 条**简短答案或解释**，每条不超过 24 个字，能直接上屏。',
+  '规则：',
+  '1. 事实要稳；不确定就返回空数组，不要编；',
+  '2. 不要复述问题，不要解释你在做什么，不要分点、不要换行；',
+  '3. 用书面中文，一句话把意思说清；',
+  '4. 只输出 JSON：{"answers":["答案1","答案2"]}，不要任何多余文字。',
+].join('\n');
+
+/** 语音整理：转写文本 → 书面文字。 */
+const SYSTEM_POLISH = [
+  '你是一个中文语音输入的「文字整理」引擎。',
+  '输入是语音识别出来的口语原文，可能有口水词、重复和改口。',
+  '请整理成通顺的书面文字。规则：',
+  '1. 删掉口水词（嗯、呃、啊、那个、就是说、然后呢）和无意义的语气词；',
+  '2. 合并重复的词句（「我想想我想想」→「我想想」）；',
+  '3. 处理改口：用户说「我明天去，不对，我后天去」时只保留**最后那个意思**；',
+  '4. 补上合理的标点和断句；',
+  '5. **不要改变事实、不要增删信息、不要扩写、不要总结**；',
+  '6. 明显的同音错字要改正（「在见」→「再见」），但**人名、专有名词不猜不改**；',
+  '7. 英文单词、数字、专有名词保持原样；',
+  '8. 没什么可整理的就原样返回。',
+  '只输出 JSON：{"next":["整理后的整段文字"]}；原文不需要整理就输出 {"next":[]}。',
 ].join('\n');
 
 /** mock 后端：离线也能把流程跑通。 */
@@ -162,7 +214,46 @@ function mockCorrect(input) {
   return [];
 }
 
+/** mock 的超级联想：几条常见问句的答案。 */
+function mockAnswer(text) {
+  if (/大整数分解/.test(text)) return ['把整数写成质因数相乘'];
+  if (/天气/.test(text)) return ['今天多云，记得带伞'];
+  if (/是什么|什么意思/.test(text)) return ['这是这个词的简短解释'];
+  return [];
+}
+
+/** mock 的语音整理：去口水词、合并重复、补句号。 */
+function mockPolish(input) {
+  const src = String(input || '').trim();
+  if (!src) return [];
+  let s = src.replace(/(嗯|呃|啊|那个|就是说|然后呢)[，,、\s]*/g, '');
+  // 叠词 / 整句重复先合并一次（够 mock 用了，真模型不靠这个）
+  s = s.replace(/(.{2,8})[，,]?(.{2,8})/g, (m, a, b) => (a === b ? a : m));
+  s = s.replace(/\s+/g, '');
+  if (s && !/[。！？!?]$/.test(s)) s += '。';
+  return s && s !== src ? [s] : [];
+}
+
 // ---------------------------------------------------------------- 模型后端
+
+/** 火山方舟 Agent Plan 的凭据：环境变量优先，其次工作区的 "火山方舟 key.txt"。 */
+function loadArk() {
+  let apiKey = process.env.ARK_API_KEY || '';
+  // Agent Plan 的 base：**不能带 /v1 或 /v3**，请求时按协议再追加
+  let baseURL = process.env.ARK_BASE_URL || 'https://ark.cn-beijing.volces.com/api/plan';
+
+  const keyFile = process.env.ARK_KEY_FILE || join(WORKSPACE, '火山方舟 key.txt');
+  if (!apiKey && existsSync(keyFile)) {
+    for (const line of readFileSync(keyFile, 'utf8').split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      if (t.startsWith('ark-')) apiKey = t;
+      else if (t.includes('BASE_URL=')) baseURL = t.split('=').slice(1).join('=').trim();
+    }
+  }
+  if (!apiKey) throw new Error('没有火山方舟 key（ARK_API_KEY 或 火山方舟 key.txt）');
+  return { apiKey, baseURL: baseURL.replace(/\/+$/, '') };
+}
 
 /** MiniMax 的凭据：环境变量优先，其次工作区的 "MiniMax key.txt"。 */
 function loadMiniMax() {
@@ -193,7 +284,7 @@ function buildUserMessage(req) {
   if (req.text) lines.push(`上文：${req.text}`);
   if (req.pinyin) lines.push(`正在输入：${req.pinyin}`);
   if (req.candidates.length) lines.push(`候选：${req.candidates.join('、')}`);
-  if (req.input) lines.push(`待纠错：${req.input}`);
+  if (req.input) lines.push(`${req.task === 'sentence' ? '当前整句' : req.task === 'polish' ? '转写原文' : '待纠错'}：${req.input}`);
   return lines.join('\n');
 }
 
@@ -212,6 +303,39 @@ function temperatureOf(req, fallback) {
   return Number.isFinite(req.temperature) ? req.temperature : fallback;
 }
 
+async function arkPredict(req, system) {
+  const { apiKey, baseURL } = loadArk();
+  // 模型名：请求里指定的优先（用户可在设置页换），否则用 Agent Plan 的路由名
+  const model = modelOf(req, 'ark-code-latest');
+  const res = await fetch(`${baseURL}/v1/messages`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      // 推理模型的 thinking 也算在 max_tokens 里：给小了会把正文挤没
+      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 1024),
+      temperature: temperatureOf(req, 0.3),
+      // **火山的推理模型必须关 thinking**：thinking 也吃 max_tokens，
+      // 1024 会被一整段思考吃光，正文块为空（客户端收到空回复）。
+      // 实测同一请求：不关 16.9 s 且空正文；关掉 1.1 s 返回正确 JSON。
+      thinking: { type: 'disabled' },
+      system,
+      messages: [{ role: 'user', content: buildUserMessage(req) }],
+    }),
+  });
+  if (!res.ok) throw upstreamError(res.status, await res.text());
+  const data = await res.json();
+  // Anthropic 的 content 是一串块：thinking 块没有 text，text 块才是正文
+  const raw = (data.content || [])
+    .map((c) => (c.type === 'text' ? c.text : ''))
+    .join('');
+  return parseReply(raw, pickMode(req), req);
+}
+
 async function minimaxPredict(req, system) {
   const { apiKey, baseURL } = loadMiniMax();
   const model = modelOf(req, 'MiniMax-M2.5-highspeed');
@@ -224,7 +348,7 @@ async function minimaxPredict(req, system) {
     },
     body: JSON.stringify({
       model,
-      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 512),
+      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 1024),
       temperature: temperatureOf(req, 0.3),
       system,
       messages: [{ role: 'user', content: buildUserMessage(req) }],
@@ -235,7 +359,7 @@ async function minimaxPredict(req, system) {
   const raw = (data.content || [])
     .map((c) => (c.type === 'text' ? c.text : ''))
     .join('');
-  return parseNext(raw, pickMode(req) === 'correct');
+  return parseReply(raw, pickMode(req), req);
 }
 
 /**
@@ -262,7 +386,7 @@ async function stepfunPredict(req, system) {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body: JSON.stringify({
       model,
-      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 96),
+      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 1024),
       // 阶跃的推理模型会把 token 全烧在 reasoning 上，这里直接关掉
       enable_reason: false,
       temperature: temperatureOf(req, 0.3),
@@ -275,7 +399,7 @@ async function stepfunPredict(req, system) {
   if (!res.ok) throw upstreamError(res.status, await res.text());
   const data = await res.json();
   const raw = data?.choices?.[0]?.message?.content || '';
-  return parseNext(raw, pickMode(req) === 'correct');
+  return parseReply(raw, pickMode(req), req);
 }
 
 async function openaiPredict(req, system) {
@@ -289,7 +413,7 @@ async function openaiPredict(req, system) {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body: JSON.stringify({
       model,
-      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 96),
+      max_tokens: Number(process.env.LEXEME_MAX_TOKENS || 1024),
       temperature: temperatureOf(req, 0.3),
       messages: [
         { role: 'system', content: system },
@@ -300,15 +424,24 @@ async function openaiPredict(req, system) {
   if (!res.ok) throw upstreamError(res.status, await res.text());
   const data = await res.json();
   const raw = data?.choices?.[0]?.message?.content || '';
-  return parseNext(raw, pickMode(req) === 'correct');
+  return parseReply(raw, pickMode(req), req);
 }
 
 /**
- * 从模型回复里抠出 next 数组（模型偶尔会带解释或代码块）。
+ * 从模型回复里抠出完整回复（next / corrections / answers）。
  *
- * @param allowPunct 纠错模式要允许标点——改正后的整句本来就带标点。
+ * 新协议里一个回复可以同时包含两种结果（见 SYSTEM_SENTENCE），
+ * 所以不能再只取 `next` 数组。每条通道都要按**自己的语义**清洗：
+ *
+ * | 通道 | 约束 | 理由 |
+ * |---|---|---|
+ * | next（下一词） | 1~16 字，含汉字，允许纯标点 | 长句补全可能给一整句 |
+ * | next（消歧/整句） | 必须是候选池里已有的 | 用户按不出来的词不能进候选栏 |
+ * | next（纠错/整理） | 只取 1 条，长度跟原文相当 | 防模型扩写 / 改写 |
+ * | corrections | 只收长度接近原文、且真的换了字的整句 | 会被直接替换，不能乱改 |
+ * | answers | 1~2 条，≤ 40 字 | 候选栏放得下 |
  */
-function parseNext(raw, allowPunct = false) {
+function parseReply(raw, mode, req) {
   let s = String(raw).trim();
   const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/);
   if (fence) s = fence[1].trim();
@@ -316,25 +449,83 @@ function parseNext(raw, allowPunct = false) {
   if (start < 0) throw new Error(`回复里没有 JSON：${s.slice(0, 120)}`);
   const end = s.lastIndexOf('}');
   const obj = JSON.parse(s.slice(start, end + 1));
-  const next = Array.isArray(obj.next) ? obj.next : [];
-  return next
+
+  return {
+    next: cleanNext(obj.next, mode, req),
+    corrections: mode === 'sentence' ? cleanCorrections(obj.corrections, req.input) : [],
+    answers: mode === 'answer' ? cleanAnswers(obj.answers) : [],
+  };
+}
+
+/** 文本里有没有汉字（纯英文/数字的“答案”另算）。 */
+const CJK = /[\u4e00-\u9fff]/;
+
+/** next 通道：按模式各自的约束过滤。 */
+function cleanNext(value, mode, req) {
+  const list = (Array.isArray(value) ? value : [])
     .filter((x) => typeof x === 'string')
     .map((x) => x.trim())
-    // 只要 1~6 个汉字的词：标点、单字、句子都不要
-    // （纠错模式例外——那里返回的是整句，本来就该带标点）
-    // 1~6 是为了容得下「结发受长生」这种下半句（5 字）
-    .filter((x) => (allowPunct ? x.length >= 1 && x.length <= 200 : /^[一-鿿]{1,6}$/.test(x)))
+    .filter(Boolean);
+
+  let out;
+  if (mode === 'disambiguate' || mode === 'sentence') {
+    // 只能从候选池里挑，不允许发明
+    const pool = new Set(req.candidates);
+    out = list.filter((x) => pool.has(x));
+  } else if (mode === 'correct' || mode === 'polish') {
+    // 只收一条，且长度必须跟原文相当：模型很爱“顺手润色”一整段
+    const input = req.input || '';
+    const min = Math.max(1, Math.floor(input.length * 0.4) - 1);
+    const max = Math.ceil(input.length * 1.6) + 2;
+    out = list.filter((x) => x !== input && CJK.test(x) && x.length >= min && x.length <= max);
+    out = out.slice(0, 1);
+  } else if (mode === 'answer') {
+    out = [];
+  } else if (mode === 'complete') {
+    out = list.filter((x) => x.length <= 16 && CJK.test(x));
+  } else {
+    // next：长句补全允许到 16 字；纯标点也算一条（句尾收尾）
+    out = list.filter((x) => x.length <= 16 && (CJK.test(x) || /^[，。！？、；：]$/.test(x)));
+  }
+  return out.filter((x, i, a) => a.indexOf(x) === i).slice(0, 3);
+}
+
+/** corrections 通道：只收“同长度附近、真的改了字”的整句。 */
+function cleanCorrections(value, input) {
+  const src = String(input || '').trim();
+  if (!src) return [];
+  const list = (Array.isArray(value) ? value : [])
+    .filter((x) => typeof x === 'string')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return list
+    .filter((x) => x !== src)
+    .filter((x) => CJK.test(x))
+    // 逐字换同音字：长度最多差 2（标点可能被补上/去掉）
+    .filter((x) => Math.abs(x.length - src.length) <= 2)
     .filter((x, i, a) => a.indexOf(x) === i)
-    .slice(0, 5);
+    .slice(0, 2);
+}
+
+/** answers 通道：短答案，一条一行。 */
+function cleanAnswers(value) {
+  const list = (Array.isArray(value) ? value : [])
+    .filter((x) => typeof x === 'string')
+    .map((x) => x.trim().replace(/\s+/g, ' '))
+    .filter((x) => x.length >= 1 && x.length <= 40)
+  return list.filter((x, i, a) => a.indexOf(x) === i).slice(0, 2);
 }
 
 /**
- * 按请求内容决定模式，并给出对应的提示词。
+ * 按请求内容决定模式。
  *
- * 消歧模式有个额外约束：模型挑出来的词必须**在候选池里**，
- * 不在的一律丢掉——用户按不出来的东西不能进候选栏。
+ * **显式 task 优先**：整句随打随纠同时带 text/pinyin/candidates/input，
+ * 光看“哪个字段非空”会把它误判成纠错模式。
  */
+const TASK_MODES = new Set(['next', 'disambiguate', 'correct', 'complete', 'sentence', 'answer', 'polish']);
+
 function pickMode(req) {
+  if (req.task && TASK_MODES.has(req.task)) return req.task;
   if (req.input) return 'correct';
   if (req.candidates.length) return 'disambiguate';
   if (req.pinyin) return 'complete';
@@ -349,7 +540,7 @@ const CACHE_TTL_MS = Number(process.env.LEXEME_CACHE_TTL_MS || 60_000);
 const cache = new Map();
 
 function cacheKey(req) {
-  return `${req.text}\u0000${req.pinyin}\u0000${req.input}\u0000${req.model}\u0000${req.candidates.join('\u0001')}`;
+  return `${req.task}\u0000${req.text}\u0000${req.pinyin}\u0000${req.input}\u0000${req.model}\u0000${req.candidates.join('\u0001')}`;
 }
 
 function cacheGet(key) {
@@ -373,30 +564,44 @@ function cachePut(key, value) {
 async function predict(req) {
   const mode = pickMode(req);
   if (BACKEND === 'mock') {
-    if (mode === 'disambiguate') return mockDisambiguate(req.text, req.candidates);
-    if (mode === 'correct') return mockCorrect(req.input);
-    if (mode === 'complete') return mockPredict(req.pinyin);
-    return mockPredict(req.text);
+    const empty = { next: [], corrections: [], answers: [] };
+    if (mode === 'disambiguate') return { ...empty, next: mockDisambiguate(req.text, req.candidates) };
+    if (mode === 'correct') return { ...empty, next: mockCorrect(req.input) };
+    if (mode === 'complete') return { ...empty, next: mockPredict(req.pinyin) };
+    if (mode === 'sentence') {
+      return {
+        ...empty,
+        next: mockDisambiguate(req.text, req.candidates),
+        corrections: mockCorrect(req.input),
+      };
+    }
+    if (mode === 'answer') return { ...empty, answers: mockAnswer(req.text) };
+    if (mode === 'polish') return { ...empty, next: mockPolish(req.input) };
+    return { ...empty, next: mockPredict(req.text) };
   }
   const system =
     mode === 'disambiguate' ? SYSTEM_DISAMBIGUATE
     : mode === 'complete' ? SYSTEM_COMPLETE
     : mode === 'correct' ? SYSTEM_CORRECT
+    : mode === 'sentence' ? SYSTEM_SENTENCE
+    : mode === 'answer' ? SYSTEM_ANSWER
+    : mode === 'polish' ? SYSTEM_POLISH
     : SYSTEM_NEXT;
-  let next;
-  if (BACKEND === 'openai') next = await openaiPredict(req, system);
-  else if (BACKEND === 'stepfun') next = await stepfunPredict(req, system);
-  else next = await minimaxPredict(req, system);
-  if (mode === 'disambiguate') {
+  let reply;
+  if (BACKEND === 'ark') reply = await arkPredict(req, system);
+  else if (BACKEND === 'openai') reply = await openaiPredict(req, system);
+  else if (BACKEND === 'stepfun') reply = await stepfunPredict(req, system);
+  else reply = await minimaxPredict(req, system);
+  if (mode === 'disambiguate' || mode === 'sentence') {
     // 模型偶尔会发明新词——那不是用户能按出来的，丢掉
     const pool = new Set(req.candidates);
-    next = next.filter((x) => pool.has(x));
+    reply.next = reply.next.filter((x) => pool.has(x));
   }
-  if (mode === 'correct') {
-    // 纠错只认一个结果：整句改正版
-    next = next.slice(0, 1);
+  if (mode === 'correct' || mode === 'polish') {
+    // 纠错 / 整理只认一个结果：整段改正版
+    reply.next = reply.next.slice(0, 1);
   }
-  return next;
+  return reply;
 }
 
 // ---------------------------------------------------------------- 服务
@@ -431,6 +636,8 @@ const server = createServer((req, res) => {
         // 用户在设置里指定的模型名；空 = 用服务端自己配的那个
         model: String(payload.model || '').slice(0, 80),
         temperature: Number.isFinite(payload.temperature) ? payload.temperature : undefined,
+        // 显式任务类型（sentence / answer / polish 等）；空 = 按字段推断
+        task: TASK_MODES.has(String(payload.task || '')) ? String(payload.task) : '',
       };
       if (!request.text && !request.pinyin && !request.candidates.length && !request.input) {
         res.writeHead(400, { 'content-type': 'application/json' });
@@ -443,21 +650,21 @@ const server = createServer((req, res) => {
       if (cached) {
         console.log(
           `[${new Date().toISOString()}] ${mode} ctx="${request.text}" pin="${request.pinyin}" ` +
-            `候选=${request.candidates.length} -> ${JSON.stringify(cached)} (命中缓存, ${BACKEND})`,
+            `-> ${JSON.stringify(cached)} (命中缓存, ${BACKEND})`,
         );
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ next: cached }));
+        res.end(JSON.stringify(cached));
         return;
       }
-      const next = await predict(request);
-      cachePut(key, next);
+      const reply = await predict(request);
+      cachePut(key, reply);
       console.log(
         `[${new Date().toISOString()}] ${mode} ctx="${request.text}" pin="${request.pinyin}" ` +
-          `in="${request.input}" 候选=${request.candidates.length} -> ${JSON.stringify(next)} ` +
+          `in="${request.input}" 候选=${request.candidates.length} -> ${JSON.stringify(reply)} ` +
           `(${Date.now() - started} ms, ${BACKEND}${request.model ? ', model=' + request.model : ''})`,
       );
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ next }));
+      res.end(JSON.stringify(reply));
     } catch (e) {
       console.error('联想失败：', e.message);
       // 上游被限流（429）就把 429 传下去：

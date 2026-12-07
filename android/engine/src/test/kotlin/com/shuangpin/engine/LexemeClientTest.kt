@@ -283,8 +283,8 @@ class LexemeClientTest {
     @Test
     fun `取走在飞的活儿时不能把排队的抹掉`() {
         val client = LexemeClient("http://127.0.0.1:1") { }
-        client.inFlight = LexemeRequest(text = "在飞") to { }
-        client.queued = LexemeRequest(text = "排队") to { }
+        client.inFlight = LexemeRequest(text = "在飞") to { _ -> }
+        client.queued = LexemeRequest(text = "排队") to { _ -> }
 
         val first = client.takeJob()
         assertNotNull("应该先取走在飞的那个", first)

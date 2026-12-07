@@ -88,6 +88,16 @@ class LexemeProtocolTest {
     }
 
     @Test
+    fun `自动识别火山地址时走 Anthropic`() {
+        // 设置了 auto（默认），地址是火山 Agent Plan：必须自动走 /v1/messages
+        val head = captureHead("/api/plan", LexemeClient.PROTOCOL_AUTO, "sk-test")
+        assertTrue(
+            "应该自动打 /api/plan/v1/messages，实际请求：$head",
+            head.startsWith("POST /api/plan/v1/messages"),
+        )
+    }
+
+    @Test
     fun `直连 OpenAI 兼容时走 chat completions`() {
         val head = captureHead("/v1", LexemeClient.PROTOCOL_OPENAI, "sk-test")
         assertTrue(

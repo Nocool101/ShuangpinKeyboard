@@ -4,6 +4,9 @@
 # MiniMax key（sk-cp-…）只给 tools/lexeme_server.mjs 用，
 # 绝对不能打进 APK，也不能提交。
 MiniMax key.txt
+# 火山方舟 Agent Plan 专用 key（ark-…）同样不能进仓库
+火山方舟 key.txt
+*key*.txt
 *.key.txt
 *.pem
 *.p12
