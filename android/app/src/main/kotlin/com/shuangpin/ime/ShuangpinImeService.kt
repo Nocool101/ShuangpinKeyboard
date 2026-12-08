@@ -318,6 +318,10 @@ class ShuangpinImeService : InputMethodService() {
     /** 辅码界面候选字的 view（画高亮、滚到选中那个用）。 */
     private val strokeCharViews = mutableListOf<TextView>()
 
+    /** 辅码整句预览里当前高亮字及其容器（句子很长时自动滚到它可见）。 */
+    private var strokePreviewBox: View? = null
+    private var strokePreviewHighlightView: View? = null
+
     /**
      * 上一次渲染时的拼音串。
      *
@@ -842,31 +846,40 @@ class ShuangpinImeService : InputMethodService() {
         // 右手模式 → 屏幕左边（正对常用标点竖列）
         // 左手模式 → 屏幕右边（正对常用标点竖列）
         // 全键盘   → 屏幕左边（候选区左边）
+        val edgeMarginPx = if (effective == ShuangpinKeyboardView.Layout.FULL) {
+            0
+        } else {
+            dp(ShuangpinKeyboardView.ONE_HAND_EDGE_MARGIN_DP).toInt()
+        }
         settingsButton?.let { btn ->
             val lp = btn.layoutParams as? FrameLayout.LayoutParams
                 ?: FrameLayout.LayoutParams(dp(SETTINGS_BTN_DP).toInt(), FrameLayout.LayoutParams.MATCH_PARENT)
             lp.width = dp(SETTINGS_BTN_DP).toInt()
-            lp.gravity = if (effective == ShuangpinKeyboardView.Layout.LEFT) {
-                Gravity.TOP or Gravity.END
+            if (effective == ShuangpinKeyboardView.Layout.LEFT) {
+                lp.gravity = Gravity.TOP or Gravity.END
+                lp.leftMargin = 0
+                lp.rightMargin = edgeMarginPx
             } else {
-                Gravity.TOP or Gravity.START
+                lp.gravity = Gravity.TOP or Gravity.START
+                lp.leftMargin = edgeMarginPx
+                lp.rightMargin = 0
             }
             btn.layoutParams = lp
         }
 
         val row = candidateRow ?: return
-        if (l == ShuangpinKeyboardView.Layout.FULL) {
+        if (effective == ShuangpinKeyboardView.Layout.FULL) {
             // 全键盘：候选区左边让出设置键的位置，候选不被它盖住。
             row.setPadding(dp(SETTINGS_BTN_DP).toInt(), 0, 0, 0)
             return
         }
-        // 留白区那一侧加内边距，候选栏就缩到跟键盘同一侧了
+        // 留白区那一侧加内边距，候选栏就缩到跟键盘同一侧了；外侧同步留出单手边距。
         val dead = (resources.displayMetrics.widthPixels *
             (1f - CANDIDATE_WIDTH_RATIO)).toInt()
-        if (l == ShuangpinKeyboardView.Layout.RIGHT) {
-            row.setPadding(dead, 0, 0, 0)
+        if (effective == ShuangpinKeyboardView.Layout.RIGHT) {
+            row.setPadding(dead, 0, edgeMarginPx, 0)
         } else {
-            row.setPadding(0, 0, dead, 0)
+            row.setPadding(edgeMarginPx, 0, dead, 0)
         }
     }
 
@@ -917,9 +930,18 @@ class ShuangpinImeService : InputMethodService() {
         }
     }
 
-    /** 刷新浅色 / 深色主题配色（跟随系统夜间模式）。 */
+    /** 设置页切了主题后通知服务层立即刷新。 */
+    fun refreshTheme() {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            applyTheme()
+        } else {
+            mainHandler.post { applyTheme() }
+        }
+    }
+
+    /** 刷新浅色 / 深色主题配色（按设置中的自动/亮色/暗色模式）。 */
     private fun applyTheme() {
-        val next = ImeTheme.palette(this)
+        val next = ImeTheme.palette(this, settings?.themeMode ?: ImeSettings.THEME_AUTO)
         val changed = next != palette
         palette = next
         keyboard?.palette = next
@@ -1007,7 +1029,7 @@ class ShuangpinImeService : InputMethodService() {
         // 键盘高度是用户可调的（最小 0.7 倍），只盖键盘的话，
         // 键盘一小，面板就放不下了——滑杆和「完成」按钮会被屏幕底边切掉。
         // 连候选区一起盖，面板始终有足够的高度。
-        palette = ImeTheme.palette(this)
+        palette = ImeTheme.palette(this, settings?.themeMode ?: ImeSettings.THEME_AUTO)
         val root = FrameLayout(this).apply {
             setBackgroundColor(palette.bg)
             // 底部留白：给系统导航条（地球切换键那一行）腾位置。
@@ -1242,9 +1264,16 @@ class ShuangpinImeService : InputMethodService() {
             }
 
             override fun onLetterSwipe(steps: Int) {
-                // 形码模式：横滑 = **在句子里的字之间挪**（长句整字选取）。
+                // 形码模式：
+                // - 当前字已输入辅码时，直接横滑移动候选字光标选择
+                // - 未输入辅码时，直接横滑在句子里的字之间选择
                 if (strokeMode) {
-                    if (steps != 0) moveStrokeSyllable(steps)
+                    if (steps != 0) {
+                        when (resolveStrokeSwipeTarget(strokeInput)) {
+                            StrokeSwipeTarget.CHAR_SELECTION -> moveStrokeCharSelection(steps)
+                            StrokeSwipeTarget.SYLLABLE_SELECTION -> moveStrokeSyllable(steps)
+                        }
+                    }
                     return
                 }
                 // 正在输入 → 横滑是「选候选」；
@@ -1262,17 +1291,11 @@ class ShuangpinImeService : InputMethodService() {
             }
 
             override fun onPinyinCaretMove(steps: Int) {
-                // 形码模式：长按之后这一滑是「高亮候选字」，不是挪拼音光标
+                // 形码模式：长按不用于挪拼音光标
                 if (strokeMode) return
                 // 长按之后的滑动 → 挪**拼音里的光标**
                 // （手指不用离开键盘就能改拼音）。
                 movePinyinCaret(steps)
-            }
-
-            override fun onStrokeCharSwipe(steps: Int) {
-                // 辅码界面：长按笔画键盘之后左右滑 → 高亮候选栏里的候选字。
-                // 普通横滑（没长按）仍然是「在句子里的字之间挪」，见 onLetterSwipe。
-                if (steps != 0) moveStrokeCharSelection(steps)
             }
 
             override fun onCaretModeChanged(active: Boolean) {
@@ -2047,6 +2070,7 @@ class ShuangpinImeService : InputMethodService() {
         if (offset == session.caret) return
         session.setCaret(offset)
         // 只重画，不动预编辑区的内容（内容没变，setComposingText 不用调）
+        updateCaretIndicator()
         renderCandidates()
         keyboard?.syncSession()
     }
@@ -2090,6 +2114,7 @@ class ShuangpinImeService : InputMethodService() {
     private fun renderCandidates() {
         val bar = candidateBar ?: return
         val scroll = candidateScroll ?: return
+        updateCaretIndicator()
 
         // 选字面板开着时候选栏整条让位：
         // 面板的「全部」页展示的就是这批候选，在面板上方再摆一份，
@@ -3110,8 +3135,8 @@ class ShuangpinImeService : InputMethodService() {
     private fun updateCaretIndicator() {
         val view = caretIndicator ?: return
         val text = session.composingText
-        if (text.isEmpty() || session.caret >= text.length) {
-            // 光标在末尾 = 不用提示（宿主自己就显示在那儿）
+        if (!shouldShowCaretIndicator(text.length, session.caret, strokeMode, editingSyllable)) {
+            // 光标在末尾，或正在辅码/单字修改模式 → 隐藏光标标签，把宽度还给候选文字
             view.visibility = View.GONE
             view.text = ""
             return
@@ -3425,6 +3450,7 @@ class ShuangpinImeService : InputMethodService() {
     private fun renderSyllableCandidates() {
         val bar = candidateBar ?: return
         val scroll = candidateScroll ?: return
+        updateCaretIndicator()
         val index = editingSyllable ?: return
         if (index !in session.pending.indices) {
             editingSyllable = null
@@ -3587,6 +3613,7 @@ class ShuangpinImeService : InputMethodService() {
         // **键盘切成笔画屏**（用户要求「点击辅码按键显示笔画键盘」）
         currentMode = ShuangpinKeyboardView.Mode.STROKE
         keyboard?.mode = ShuangpinKeyboardView.Mode.STROKE
+        updateCaretIndicator()
         lastCandidateSig = null
         renderCandidates()
     }
@@ -3606,6 +3633,7 @@ class ShuangpinImeService : InputMethodService() {
         resetStrokeState()
         currentMode = ShuangpinKeyboardView.Mode.CHINESE
         keyboard?.mode = ShuangpinKeyboardView.Mode.CHINESE
+        updateCaretIndicator()
         lastCandidateSig = null
         renderCandidates()
     }
@@ -3622,6 +3650,8 @@ class ShuangpinImeService : InputMethodService() {
         strokeCharIndex = -1
         strokeCharItems = emptyList()
         strokeCharViews.clear()
+        strokePreviewBox = null
+        strokePreviewHighlightView = null
         // **键盘也要切回字母屏**：形码屏只是一个临时面板，
         // 上屏之后用户要接着打下一句，停在笔画屏等于把键盘锁住了
         // （用户反馈「上屏之后还是辅码键盘」）。
@@ -3629,6 +3659,7 @@ class ShuangpinImeService : InputMethodService() {
             currentMode = ShuangpinKeyboardView.Mode.CHINESE
             keyboard?.mode = ShuangpinKeyboardView.Mode.CHINESE
         }
+        updateCaretIndicator()
     }
 
     /**
@@ -3675,6 +3706,7 @@ class ShuangpinImeService : InputMethodService() {
     private fun renderStrokeCandidates() {
         val bar = candidateBar ?: return
         val scroll = candidateScroll ?: return
+        updateCaretIndicator()
         if (session.pending.isEmpty()) {
             exitStroke()
             return
@@ -3716,24 +3748,28 @@ class ShuangpinImeService : InputMethodService() {
         // 重建候选字视图：高亮下标只要还落在这一批字里就保留
         // （长按结束/刷新也会走到这里，用户滑好的高亮不该被冲掉）。
         strokeCharViews.clear()
+        strokePreviewBox = null
+        strokePreviewHighlightView = null
         val shown = filtered.take(STROKE_CHAR_LIMIT)
         strokeCharItems = shown
         if (strokeCharIndex >= shown.size) strokeCharIndex = -1
         // 没高亮才回第一页；高亮时下面会按选中项滚回去（不然滑到哪里都归零）
-        if (strokeCharIndex < 0) scroll.scrollTo(0, 0)
+        if (strokeCharIndex < 0 && strokeInput.isNotEmpty()) scroll.scrollTo(0, 0)
 
         // ① 预览 + 候选字
         if (strokeInput.isEmpty()) {
-            // **还没输入辅码**（刚进来 / 刚选好一个字）：显示整句。
-            // 用户要求：「不输入辅码的情况下显示整句，输入辅码之后才只显示对应的字，
-            // 选好之后继续保持整句」。
+            // **还没输入辅码**（刚进来 / 刚选好上一字自动切到下一字）：显示整句，当前字蓝底高亮。
             addStrokePreview(splitChars(base), strokeSyllable, clickable = true)
             for (ch in shown) addStrokeChar(ch)
             applyStrokeCharSelection()
-            if (strokeCharIndex >= 0) scrollStrokeCharToSelected()
+            if (strokeCharIndex >= 0) {
+                scrollStrokeCharToSelected()
+            } else {
+                scrollStrokePreviewToSelected()
+            }
             addStrokeHint(
-                if (strokeJustPicked) "已选好 · 点一个字继续改，或点「返回」收起辅码"
-                else "点一个字 / 长按空格横滑切换，按第一笔开始筛"
+                if (strokeJustPicked) "已切到下一字 · 输入笔画或滑选字，空格直接上屏"
+                else "点字或横滑选字，输入笔画开始筛"
             )
         } else {
             // **正在输辅码**：只显示当前这个字。
@@ -3749,11 +3785,11 @@ class ShuangpinImeService : InputMethodService() {
             when {
                 shown.isEmpty() && strokeInput.length >= 2 ->
                     addStrokeHint("没有首笔「${strokeInput[0]}」末笔「${strokeInput[1]}」的字")
-                strokeInput.length == 1 -> addStrokeHint("再按最后一笔")
+                strokeInput.length == 1 -> addStrokeHint("再按末笔 · 横滑选字后空格确认")
                 // 有结果时也把条件摆出来：用户一眼能看出系统认的是哪两笔
                 // （「师」的末笔是右边「巾」中间那一竖，常被误看成横折）
                 else -> addStrokeHint(
-                    "首笔${strokeInput[0]} 末笔${strokeInput[1]} · ${shown.size} 个"
+                    "首笔${strokeInput[0]} 末笔${strokeInput[1]} · 横滑选字"
                 )
             }
         }
@@ -3856,43 +3892,65 @@ class ShuangpinImeService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4f).toInt(), 0, dp(8f).toInt(), 0)
         }
+        strokePreviewBox = box
         for ((i, ch) in items.withIndex()) {
-            box.addView(
-                TextView(this).apply {
-                    text = ch
-                    textSize = if (big) 26f else 20f
-                    gravity = Gravity.CENTER
-                    includeFontPadding = false
-                    setPadding(
-                        dp(if (big) 10f else 3f).toInt(),
-                        dp(if (big) 2f else 1f).toInt(),
-                        dp(if (big) 10f else 3f).toInt(),
-                        dp(if (big) 2f else 1f).toInt(),
-                    )
-                    if (i == highlight) {
-                        setTextColor(android.graphics.Color.WHITE)
-                        setBackgroundColor(palette.accent)
-                    } else {
-                        setTextColor(palette.ink)
-                    }
-                    if (clickable) {
-                        setOnClickListener {
-                            // 整句里点某个字 → 切到那一个字，进入它的单字辅码。
-                            // 字数必须与音节数对得上（整串命中的长词对不上就不切）。
-                            if (items.size == session.pending.size) {
-                                strokeSyllable = i
-                                strokeJustPicked = false
-                                strokeInput = ""
-                                resetStrokeCharSelection()
-                                lastCandidateSig = null
-                                renderCandidates()
-                            }
+            val tv = TextView(this).apply {
+                text = ch
+                textSize = if (big) 26f else 20f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setPadding(
+                    dp(if (big) 10f else 3f).toInt(),
+                    dp(if (big) 2f else 1f).toInt(),
+                    dp(if (big) 10f else 3f).toInt(),
+                    dp(if (big) 2f else 1f).toInt(),
+                )
+                if (i == highlight) {
+                    setTextColor(android.graphics.Color.WHITE)
+                    setBackgroundColor(palette.accent)
+                } else {
+                    setTextColor(palette.ink)
+                }
+                if (clickable) {
+                    setOnClickListener {
+                        // 整句里点某个字 → 切到那一个字，进入它的单字辅码。
+                        // 字数必须与音节数对得上（整串命中的长词对不上就不切）。
+                        if (items.size == session.pending.size) {
+                            strokeSyllable = i
+                            strokeJustPicked = false
+                            strokeInput = ""
+                            resetStrokeCharSelection()
+                            lastCandidateSig = null
+                            renderCandidates()
                         }
                     }
-                },
-            )
+                }
+            }
+            if (i == highlight) strokePreviewHighlightView = tv
+            box.addView(tv)
         }
         candidateBar?.addView(box)
+    }
+
+    /** 长句整句预览时，确保当前高亮的字滚进可见区域。 */
+    private fun scrollStrokePreviewToSelected() {
+        val scroll = candidateScroll ?: return
+        val box = strokePreviewBox ?: return
+        val view = strokePreviewHighlightView ?: return
+        val pageW = scroll.width
+        if (pageW <= 0) return
+        if (view.width <= 0 || box.width <= 0) {
+            view.post { scrollStrokePreviewToSelected() }
+            return
+        }
+        val left = box.left + view.left
+        val right = left + view.width
+        val target = when {
+            left < scroll.scrollX -> left
+            right > scroll.scrollX + pageW -> right - pageW
+            else -> scroll.scrollX
+        }
+        if (target != scroll.scrollX) scroll.scrollTo(target, 0)
     }
 
     /** 笔画过滤后的候选字：点一下替换选中的那个字。 */
@@ -4017,7 +4075,7 @@ class ShuangpinImeService : InputMethodService() {
 
         // 多音节：替换预览里的字
         val text = items.joinToString("")
-        if (strokeSyllable >= session.pending.size - 1) {
+        if (resolveStrokePick(strokeSyllable, session.pending.size, items.size) == StrokePickAction.COMMIT) {
             // **最后一个字选好了 → 整句直接上屏**，不用再按一次空格。
             // 同时学一条「拼音 → 这句文字」：下次打同样的拼音，
             // 候选第一就是它，不用再进来按辅码（需求 4）。
@@ -4025,14 +4083,14 @@ class ShuangpinImeService : InputMethodService() {
             return
         }
 
-        // 还没到最后一个字：**选好这一个字，先把整句显示回来**。
-        // 不自动跳到下一个字——用户要求「选好之后再全部显示注意保暖」。
-        // 要继续改下一个字，点整句里的那个字就行（预览里的字可点）。
+        // 还没到最后一个字：**选好当前字后，自动切到下一个字的辅码输入**。
+        // 如果后面不需要再改，直接按空格即可整句上屏；也可点整句预览里的任意字跳转。
         //
         // **后面的字跟着新语境重新选**：用户把「大学」改成「大雪」之后，
         // 「史学吗」不该让他一个个再改——按新的前缀重选一遍，
         // 直接给「是雪吗」，空格就能上屏整句。
         val refined = refineAfterEdit(text, strokeSyllable)
+        strokeSyllable += 1
         strokeOrig = refined
         strokeBase = refined
         topCandidateText = refined
@@ -4410,6 +4468,7 @@ class ShuangpinImeService : InputMethodService() {
     private fun showVoiceStatus() {
         val bar = candidateBar ?: return
         val scroll = candidateScroll ?: return
+        updateCaretIndicator()
         val text = when (voiceState) {
             VoiceController.State.RECORDING -> "● 录音中… 松手结束"
             VoiceController.State.RECOGNIZING -> "识别中…"
@@ -5204,6 +5263,7 @@ class ShuangpinImeService : InputMethodService() {
         if (strokeMode) {
             if (strokeInput.isNotEmpty()) {
                 strokeInput = strokeInput.dropLast(1)
+                resetStrokeCharSelection()
                 lastCandidateSig = null
                 renderCandidates()
             } else {
@@ -5913,6 +5973,10 @@ class ShuangpinImeService : InputMethodService() {
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
+    internal enum class StrokePickAction { COMMIT, ADVANCE }
+
+    internal enum class StrokeSwipeTarget { CHAR_SELECTION, SYLLABLE_SELECTION }
+
     companion object {
         /** 纠错记忆的文件名（格式：`错\t对`，跟引擎层一致）。 */
         private const val CORRECTION_MEMORY_FILE = "correction_memory.tsv"
@@ -5929,6 +5993,34 @@ class ShuangpinImeService : InputMethodService() {
         @Volatile
         var instance: ShuangpinImeService? = null
             private set
+
+        /** 辅码选中当前字后的流转：最后一个字直接整句上屏，否则自动进入下一字辅码输入。 */
+        internal fun resolveStrokePick(
+            currentSyllable: Int,
+            pendingCount: Int,
+            itemCount: Int,
+        ): StrokePickAction =
+            if (pendingCount <= 1 || currentSyllable >= pendingCount - 1 || currentSyllable >= itemCount - 1) {
+                StrokePickAction.COMMIT
+            } else {
+                StrokePickAction.ADVANCE
+            }
+
+        /** 辅码模式横滑判定：已输辅码时滑选当前字候选，未输辅码时在整句文字间切换。 */
+        internal fun resolveStrokeSwipeTarget(strokeInput: String): StrokeSwipeTarget =
+            if (strokeInput.isNotEmpty()) {
+                StrokeSwipeTarget.CHAR_SELECTION
+            } else {
+                StrokeSwipeTarget.SYLLABLE_SELECTION
+            }
+
+        /** 仅在拼音编辑态且光标不在末尾时显示「光标位置」标签，避免在辅码模式挤占文字宽度。 */
+        internal fun shouldShowCaretIndicator(
+            composingTextLength: Int,
+            caret: Int,
+            strokeMode: Boolean,
+            editingSyllable: Int?,
+        ): Boolean = !strokeMode && editingSyllable == null && composingTextLength > 0 && caret < composingTextLength
         /** 日志标签。 */
         private const val TAG = "ShuangpinIME"
 

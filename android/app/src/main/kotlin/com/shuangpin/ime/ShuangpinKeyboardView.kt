@@ -176,20 +176,6 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         fun onPinyinCaretMove(steps: Int) {}
 
         /**
-         * **长按之后**在**笔画键盘**（辅码界面）上横向滑动 → 高亮候选字。
-         *
-         * 辅码界面的键盘只有「一丨丿丶乙」五个笔画键，用户在键上长按之后
-         * 左右滑，滑的不是拼音光标，而是候选栏里那一排候选字：
-         * 手指往右 = 往后走，往左 = 往前翻，被选中的字蓝底高亮，
-         * 按空格就选它（效果跟直接点候选字一样）。
-         *
-         * 普通横滑（没长按）仍然是「在句子里的字之间挪」，那条不动。
-         *
-         * @param steps 位移步数（正 = 往右）：候选**个数**
-         */
-        fun onStrokeCharSwipe(steps: Int) {}
-
-        /**
          * 进入 / 退出「长按滑动挪拼音光标」模式。
          *
          * 进入时候选栏要把**拼音角标**收起来：手指正压在键盘上滑，
@@ -643,11 +629,19 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val oneHand = layout != Layout.FULL
 
         // 字母区（和底栏）占的横向范围。
-        // 单手模式只占屏宽的一部分，**贴着拇指那一侧**——
-        // 拇指的支点在手机右下角，键盘越靠右越好够。
+        // 单手模式只占屏宽的一部分，**贴着拇指那一侧**，同时外侧留出安全边距
+        // 避免贴死屏幕边缘/曲面边导致难按或误触系统侧滑返回。
         // 宽度比例可以由用户自己调（见 widthRatio）。
-        blockWidth = if (oneHand) width * widthRatio else width.toFloat()
-        blockLeft = if (layout == Layout.RIGHT) width - blockWidth else 0f
+        val edgeMargin = if (oneHand) dp(ONE_HAND_EDGE_MARGIN_DP) else 0f
+        val bounds = computeHorizontalBounds(
+            totalWidth = width.toFloat(),
+            layout = layout,
+            widthRatio = widthRatio,
+            edgeMargin = edgeMargin,
+            minAvailWidth = dp(120f),
+        )
+        blockWidth = bounds.blockWidth
+        blockLeft = bounds.blockLeft
 
         // 单手模式底栏矮一点，把高度让给字母键——
         // 键变窄了，高度得补回来，点击面积才不至于缩水太多。
@@ -674,9 +668,9 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             Mode.STROKE -> layoutStroke(pad, gap, rowGap, bottomH)
         }
 
-        // 单手模式：留白区那一列放常用标点（贴着屏幕远端），
+        // 单手模式：留白区那一列放常用标点（靠近远端但保留外边距），
         // 全键盘模式没有留白区，常用标点靠数字面板左列的「符号」键。
-        if (oneHand) layoutSideColumn(gap, bottomH)
+        if (oneHand) layoutSideColumn(edgeMargin)
         // 数字面板**不要底栏**——它右列自带 退格/空格/确认（跟参考图一样）
         if (mode != Mode.NUMBER) {
             layoutBottomBar(pad, gap, bottomH, oneHand)
@@ -784,24 +778,21 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
      * 键盘本体缩到拇指那一侧之后，中间空出来一大条，
      * 标点列贴在远端像一条「边栏」，不跟键盘本体挤在一起。
      */
-    private fun layoutSideColumn(gap: Float, bottomH: Float) {
+    private fun layoutSideColumn(edgeMargin: Float) {
         // 留白条有多宽取决于屏宽和 ONE_HAND_WIDTH_RATIO，
         // 不能写死 52dp——窄屏上会把这一列标点推到屏幕外（左侧按不到）。
-        val stripLeft: Float
-        val stripRight: Float
-        if (layout == Layout.RIGHT) {
-            stripLeft = 0f
-            stripRight = (blockLeft - dp(4f)).coerceAtLeast(0f)
-        } else {
-            stripLeft = blockLeft + blockWidth + dp(4f)
-            stripRight = width.toFloat()
-        }
-        val stripW = stripRight - stripLeft
-        if (stripW < dp(30f)) return   // 太窄就干脆不放，别做一个按不到的键
-        // 标点列**把留白填满**（上限 64 dp）：留白太宽看着像屏幕那边坏了
-        val w = stripW.coerceAtMost(dp(64f))
-        // 贴远端：右手模式贴屏幕左边，左手模式贴屏幕右边
-        val x = if (layout == Layout.RIGHT) stripLeft else stripRight - w
+        val bounds = computeSideColumnBounds(
+            totalWidth = width.toFloat(),
+            layout = layout,
+            blockLeft = blockLeft,
+            blockWidth = blockWidth,
+            edgeMargin = edgeMargin,
+            stripGap = dp(4f),
+            minStripWidth = dp(30f),
+            maxColumnWidth = dp(64f),
+        ) ?: return
+        val x = bounds.left
+        val w = bounds.width
         // 竖长：从键盘顶一直到底，每个标点占一格
         val top = dp(3f)
         val h = height - top - dp(3f)
@@ -1161,7 +1152,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         if (layout != Layout.FULL) {
             // 单手模式：字母区跟留白区之间画一道淡线，
             // 让「键盘只占这一边」这件事一眼看得出来，不至于以为屏幕那边坏了。
-            val edge = if (layout == Layout.RIGHT) blockLeft else blockWidth
+            val edge = if (layout == Layout.RIGHT) blockLeft else blockLeft + blockWidth
             stroke.strokeWidth = dp(1f)
             stroke.color = p.deadBorder
             canvas.drawLine(edge, 0f, edge, height.toFloat(), stroke)
@@ -1251,11 +1242,12 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         fill.color = when {
             key === pressed -> p.pressedBg
             face.dead -> p.deadBg
+            face.accent -> p.accentKeyBg
             else -> p.keyBg
         }
         canvas.drawRoundRect(key.rect, dp(8f), dp(8f), fill)
 
-        stroke.strokeWidth = dp(if (face.accent) 1.6f else 1f)
+        stroke.strokeWidth = dp(if (face.accent) 1.8f else 1f)
         stroke.color = when {
             face.accent -> p.accent
             face.dead -> p.deadBorder
@@ -1275,7 +1267,11 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         // 键位字母角标：告诉用户「这个键上按的是哪个字母」。
         // 韵母位上主标签让给韵母了，角标就是唯一的找键线索，必须够大看得清。
         face.badge?.let { badge ->
-            badgeText.color = if (face.dead) p.deadText else p.badge
+            badgeText.color = when {
+                face.dead -> p.deadText
+                face.accent -> p.accentKeyBadge
+                else -> p.badge
+            }
             badgeText.textSize = dp(
                 when {
                     narrow -> 9.5f
@@ -1290,7 +1286,11 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         val hasSub = !sub.isNullOrEmpty()
 
         // 主标签：声母位是声母，韵母位是韵母
-        bigText.color = if (face.dead) p.deadText else p.ink
+        bigText.color = when {
+            face.dead -> p.deadText
+            face.accent -> p.accentKeyText
+            else -> p.ink
+        }
         bigText.textSize = dp(
             when {
                 tight -> 13f
@@ -1624,8 +1624,13 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             voiceStarted = false
             handler.postDelayed(voiceHoldStarter, VOICE_HOLD_MS)
         }
-        val spaceOk = key?.kind != Kind.SPACE || !spaceLongPressForVoice
-        if (swipeEligible && spaceOk) {
+        if (shouldScheduleCaretLongPress(
+                swipeEligible = swipeEligible,
+                isSpaceKey = key?.kind == Kind.SPACE,
+                spaceLongPressForVoice = spaceLongPressForVoice,
+                mode = mode,
+            )
+        ) {
             handler.postDelayed(longPressStarter, LONG_PRESS_MS)
         }
     }
@@ -1657,27 +1662,15 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             }
         }
         if (swiping) {
-            if (caretMode && !cursorMode()) {
-                if (mode == Mode.STROKE) {
-                    val steps = candidateSteps(dx)
-                    if (steps != reportedSteps) {
-                        Log.d(
-                            "ShuangpinIME",
-                            "swipe: 辅码高亮 dx=$dx 步数=${steps - reportedSteps} (累计 $steps 个)",
-                        )
-                        listener?.onStrokeCharSwipe(steps - reportedSteps)
-                        reportedSteps = steps
-                    }
-                } else {
-                    val chars = caretCharSteps(dx)
-                    if (chars != caretSteps) {
-                        Log.d(
-                            "ShuangpinIME",
-                            "swipe: 挪拼音光标 dx=$dx 步数=${chars - caretSteps} (累计 $chars 字)",
-                        )
-                        listener?.onPinyinCaretMove(chars - caretSteps)
-                        caretSteps = chars
-                    }
+            if (caretMode && !cursorMode() && mode != Mode.STROKE) {
+                val chars = caretCharSteps(dx)
+                if (chars != caretSteps) {
+                    Log.d(
+                        "ShuangpinIME",
+                        "swipe: 挪拼音光标 dx=$dx 步数=${chars - caretSteps} (累计 $chars 字)",
+                    )
+                    listener?.onPinyinCaretMove(chars - caretSteps)
+                    caretSteps = chars
                 }
             } else if (cursorMode()) {
                 val chars = cursorCharSteps(dx)
@@ -1898,6 +1891,69 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
          * 这个常量是 public 的（服务层要拿它算留白）。
          */
         const val ONE_HAND_WIDTH_RATIO = 0.80f
+
+        /**
+         * 单手模式下键盘左右两侧与屏幕边缘的安全边距（dp）。
+         *
+         * 避免最外侧按键（右手 p/l/m/换行、左手 q/a/z/123 以及远端标点列）
+         * 紧贴屏幕边缘或手机壳/曲面边，导致拇指不好按或误触系统侧滑返回。
+         */
+        const val ONE_HAND_EDGE_MARGIN_DP = 12f
+
+        internal data class HorizontalBounds(val blockLeft: Float, val blockWidth: Float)
+
+        internal data class SideColumnBounds(val left: Float, val width: Float)
+
+        /** 辅码模式移除长按按压选字，只保留正常输入时的长按挪拼音光标。 */
+        internal fun shouldScheduleCaretLongPress(
+            swipeEligible: Boolean,
+            isSpaceKey: Boolean,
+            spaceLongPressForVoice: Boolean,
+            mode: Mode,
+        ): Boolean = swipeEligible && mode != Mode.STROKE && (!isSpaceKey || !spaceLongPressForVoice)
+
+        /** 计算主键盘区的横向起点与宽度（单手模式两侧保留 [edgeMargin] 安全边距）。 */
+        internal fun computeHorizontalBounds(
+            totalWidth: Float,
+            layout: Layout,
+            widthRatio: Float,
+            edgeMargin: Float,
+            minAvailWidth: Float,
+        ): HorizontalBounds {
+            if (layout == Layout.FULL) return HorizontalBounds(0f, totalWidth)
+            val availWidth = (totalWidth - edgeMargin * 2f).coerceAtLeast(minAvailWidth)
+            val bw = availWidth * widthRatio
+            val bl = if (layout == Layout.RIGHT) totalWidth - edgeMargin - bw else edgeMargin
+            return HorizontalBounds(bl, bw)
+        }
+
+        /** 计算单手模式下远端标点竖列的横向位置与宽度（太窄则返回 null）。 */
+        internal fun computeSideColumnBounds(
+            totalWidth: Float,
+            layout: Layout,
+            blockLeft: Float,
+            blockWidth: Float,
+            edgeMargin: Float,
+            stripGap: Float,
+            minStripWidth: Float,
+            maxColumnWidth: Float,
+        ): SideColumnBounds? {
+            if (layout == Layout.FULL) return null
+            val stripLeft: Float
+            val stripRight: Float
+            if (layout == Layout.RIGHT) {
+                stripLeft = edgeMargin
+                stripRight = (blockLeft - stripGap).coerceAtLeast(stripLeft)
+            } else {
+                stripLeft = blockLeft + blockWidth + stripGap
+                stripRight = (totalWidth - edgeMargin).coerceAtLeast(stripLeft)
+            }
+            val stripW = stripRight - stripLeft
+            if (stripW < minStripWidth) return null
+            val w = stripW.coerceAtMost(maxColumnWidth)
+            val left = if (layout == Layout.RIGHT) stripLeft else stripRight - w
+            return SideColumnBounds(left, w)
+        }
 
         /**
          * 单手模式宽度比例的**下限**。

@@ -91,6 +91,16 @@ class ImeSettings(context: Context) {
         set(v) = prefs.edit().putBoolean(KEY_VOICE_POLISH, v).apply()
 
     /**
+     * 主题模式：
+     * - `auto`（默认）：跟随手机系统的浅色 / 深色模式自动切换
+     * - `light`：固定亮色主题
+     * - `dark`：固定暗色主题
+     */
+    var themeMode: String
+        get() = prefs.getString(KEY_THEME_MODE, THEME_AUTO) ?: THEME_AUTO
+        set(v) = prefs.edit().putString(KEY_THEME_MODE, v).apply()
+
+    /**
      * 键盘形态：
      * - `full`：全键盘，横跨屏宽
      * - `right`：单手·右手，字母区收窄到右侧
@@ -403,6 +413,17 @@ class ImeSettings(context: Context) {
         const val KEY_CORRECT_SENTENCE = "correct.sentence"
 
         const val KEY_RERANK_ENABLED = "rerank.enabled"
+
+        const val KEY_THEME_MODE = "theme.mode"
+
+        /** 自动主题（跟随手机浅色/深色模式）。 */
+        const val THEME_AUTO = "auto"
+
+        /** 固定亮色主题。 */
+        const val THEME_LIGHT = "light"
+
+        /** 固定暗色主题。 */
+        const val THEME_DARK = "dark"
 
         const val KEY_KEY_LAYOUT = "key.layout"
 

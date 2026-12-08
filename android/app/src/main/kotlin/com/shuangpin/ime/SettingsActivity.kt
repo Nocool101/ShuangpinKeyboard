@@ -53,6 +53,7 @@ import java.util.Locale
 class SettingsActivity : Activity() {
 
     private lateinit var settings: ImeSettings
+    private lateinit var palette: ImePalette
 
     /** 输入框要留到最后统一保存，不能改一个丢一个。 */
     private var cloudEndpoint: EditText? = null
@@ -69,8 +70,10 @@ class SettingsActivity : Activity() {
     private val permStateViewId = View.generateViewId()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         settings = ImeSettings(this)
+        palette = ImeTheme.palette(this, settings.themeMode)
+        setTheme(if (palette.dark) R.style.SettingsTheme_Dark else R.style.SettingsTheme)
+        super.onCreate(savedInstanceState)
         setContentView(buildUi())
     }
 
@@ -82,13 +85,14 @@ class SettingsActivity : Activity() {
         // 外层：蓝色头部 + 可滚动的设置内容
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#FFFFFF"))
+            setBackgroundColor(if (palette.dark) palette.bg else Color.WHITE)
         }
 
         val header = buildHeader()
         outer.addView(header)
 
         val scroll = ScrollView(this).apply {
+            id = ID_SCROLL
             // 挂载的瞬间，系统会把焦点给第一个可聚焦的子 View（第一个 EditText），
             // ScrollView 随即滚到那儿去。
             // FOCUS_BEFORE_DESCENDANTS 让焦点先落在 ScrollView 自己身上，
@@ -110,12 +114,15 @@ class SettingsActivity : Activity() {
                 text = "启用方法：系统设置 → 语言和输入法 → 虚拟键盘 → 启用并切换到「双拼输入法」。" +
                     "调不出键盘时，长按地球键也能进这一屏。"
                 textSize = 13f
-                setTextColor(Color.parseColor("#5B6472"))
+                setTextColor(palette.sub)
             }
         )
         root.addView(divider())
 
         buildBackupSection(root)
+        root.addView(divider())
+
+        buildThemeSection(root)
         root.addView(divider())
 
         buildLayoutSection(root)
@@ -243,6 +250,41 @@ class SettingsActivity : Activity() {
     }
 
     /**
+     * 外观主题：自动（跟随手机浅色/深色模式）/ 亮色 / 暗色。
+     *
+     * 选完立刻通知输入法服务刷新键盘配色，并重建设置页本身让用户马上看到效果。
+     */
+    private fun buildThemeSection(root: LinearLayout) {
+        root.addView(sectionTitle("外观主题"))
+        root.addView(
+            hint("「自动」会根据手机当前的浅色/深色模式自动切换；也可手动固定为亮色或暗色主题。")
+        )
+        val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val options = listOf(
+            "自动（跟随系统）" to ImeSettings.THEME_AUTO,
+            "亮色主题" to ImeSettings.THEME_LIGHT,
+            "暗色主题" to ImeSettings.THEME_DARK,
+        )
+        val current = settings.themeMode
+        for ((label, value) in options) {
+            val rb = RadioButton(this).apply {
+                text = label
+                setTextColor(palette.ink)
+            }
+            group.addView(rb)
+            rb.isChecked = value == current
+            rb.setOnCheckedChangeListener { _, checked ->
+                if (checked && settings.themeMode != value) {
+                    settings.themeMode = value
+                    ShuangpinImeService.instance?.refreshTheme()
+                    recreate()
+                }
+            }
+        }
+        root.addView(group)
+    }
+
+    /**
      * 键盘布局：单手右手 / 单手左手 / 全键盘。
      *
      * 单手模式把字母区收窄到拇指那一侧，**字母的相对位置不变**——
@@ -268,7 +310,10 @@ class SettingsActivity : Activity() {
         )
         val current = settings.keyLayout
         for ((label, value) in options) {
-            val rb = RadioButton(this).apply { text = label }
+            val rb = RadioButton(this).apply {
+                text = label
+                setTextColor(palette.ink)
+            }
             group.addView(rb)
             // 先定选中状态再挂监听——反过来的话初始化就会误触发一次
             rb.isChecked = value == current
@@ -294,7 +339,10 @@ class SettingsActivity : Activity() {
         )
         val currentFinal = settings.finalArrange
         for ((label, value) in finalOptions) {
-            val rb = RadioButton(this).apply { text = label }
+            val rb = RadioButton(this).apply {
+                text = label
+                setTextColor(palette.ink)
+            }
             finalGroup.addView(rb)
             // 先定选中状态再挂监听——反过来的话初始化就会误触发一次
             rb.isChecked = value == currentFinal
@@ -341,7 +389,7 @@ class SettingsActivity : Activity() {
                     append("当前已学 $count 个词、$charCount 条单字偏好、$habitCount 条笔顺习惯")
                 }
                 textSize = 14f
-                setTextColor(Color.parseColor("#5B6472"))
+                setTextColor(palette.sub)
                 setPadding(0, dp(6), 0, dp(4))
             }
         )
@@ -455,12 +503,14 @@ class SettingsActivity : Activity() {
             "服务地址（base）",
             settings.llmEndpoint,
             "OpenAI 兼容：…/v1 ｜ Anthropic 兼容：…/（base）｜ 自建：http://192.168.x.x:8787",
+            viewId = ID_CLOUD_ENDPOINT,
         ).also { cloudEndpoint = it }
         val model = textRow(
             root,
             "模型名",
             settings.llmModel,
             "任意厂商的模型名；留空 = 用服务端自己配的",
+            viewId = ID_CLOUD_MODEL,
         ).also { cloudModel = it }
         val apiKey = textRow(
             root,
@@ -468,9 +518,15 @@ class SettingsActivity : Activity() {
             settings.llmApiKey,
             "OpenAI / Anthropic 兼容时填；自建服务留空",
             password = true,
+            viewId = ID_CLOUD_API_KEY,
         ).also { cloudApiKey = it }
-        val temperature = textRow(root, "温度", settings.llmTemperature.toString(), "0.3")
-            .also { cloudTemperature = it }
+        val temperature = textRow(
+            root,
+            "温度",
+            settings.llmTemperature.toString(),
+            "0.3",
+            viewId = ID_CLOUD_TEMPERATURE,
+        ).also { cloudTemperature = it }
 
         root.addView(
             switchRow(
@@ -538,19 +594,37 @@ class SettingsActivity : Activity() {
             "识别接口地址",
             settings.asrEndpoint,
             "https://…/v1/audio/transcriptions",
+            viewId = ID_ASR_ENDPOINT,
         ).also { asrEndpoint = it }
-        val model = textRow(root, "识别模型名", settings.asrModel, "任意厂商的模型名（whisper-1 / paraformer / doubao-seed-asr-2.0…）")
-            .also { asrModel = it }
+        val model = textRow(
+            root,
+            "识别模型名",
+            settings.asrModel,
+            "任意厂商的模型名（whisper-1 / paraformer / doubao-seed-asr-2.0…）",
+            viewId = ID_ASR_MODEL,
+        ).also { asrModel = it }
         val resourceId = textRow(
             root,
             "资源 ID（仅 WebSocket 兼容协议需要）",
             settings.asrResourceId.ifBlank { VolcAsrProtocol.RESOURCE_ID },
             VolcAsrProtocol.RESOURCE_ID,
+            viewId = ID_ASR_RESOURCE_ID,
         ).also { asrResourceId = it }
-        val apiKey = textRow(root, "API Key", settings.asrApiKey, "没有就留空", password = true)
-            .also { asrApiKey = it }
-        val language = textRow(root, "语言", settings.asrLanguage, "zh")
-            .also { asrLanguage = it }
+        val apiKey = textRow(
+            root,
+            "API Key",
+            settings.asrApiKey,
+            "没有就留空",
+            password = true,
+            viewId = ID_ASR_API_KEY,
+        ).also { asrApiKey = it }
+        val language = textRow(
+            root,
+            "语言",
+            settings.asrLanguage,
+            "zh",
+            viewId = ID_ASR_LANGUAGE,
+        ).also { asrLanguage = it }
 
         root.addView(
             Button(this).apply {
@@ -575,7 +649,7 @@ class SettingsActivity : Activity() {
                 id = permStateViewId
                 text = ""
                 textSize = 13f
-                setTextColor(Color.parseColor("#5B6472"))
+                setTextColor(palette.sub)
                 setPadding(0, dp(8), 0, 0)
             }
         )
@@ -861,10 +935,9 @@ class SettingsActivity : Activity() {
             )
             .setPositiveButton("导入") { _, _ ->
                 settings.importValues(values)
-                // 重建一份：导入的值要立刻体现在这一屏上
-                settings = ImeSettings(this)
-                setContentView(buildUi())
+                ShuangpinImeService.instance?.refreshTheme()
                 toast("配置已导入；重新弹出键盘后生效")
+                recreate()
             }
             .setNegativeButton("取消", null)
             .show()
@@ -1065,19 +1138,19 @@ class SettingsActivity : Activity() {
     private fun sectionTitle(text: String): View = TextView(this).apply {
         this.text = text
         textSize = 16f
-        setTextColor(Color.parseColor("#171B23"))
+        setTextColor(palette.ink)
         setPadding(0, dp(12), 0, dp(4))
     }
 
     private fun hint(text: String): View = TextView(this).apply {
         this.text = text
         textSize = 12f
-        setTextColor(Color.parseColor("#7A8494"))
+        setTextColor(palette.badge)
         setPadding(0, dp(4), 0, dp(4))
     }
 
     private fun divider(): View = View(this).apply {
-        setBackgroundColor(Color.parseColor("#E5E8EE"))
+        setBackgroundColor(if (palette.dark) palette.divider else Color.parseColor("#E5E8EE"))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
         ).also { it.topMargin = dp(12); it.bottomMargin = dp(4) }
@@ -1117,7 +1190,7 @@ class SettingsActivity : Activity() {
             TextView(this).apply {
                 text = title
                 textSize = 15f
-                setTextColor(Color.parseColor("#171B23"))
+                setTextColor(palette.ink)
             }
         )
         if (desc.isNotBlank()) {
@@ -1125,7 +1198,7 @@ class SettingsActivity : Activity() {
                 TextView(this).apply {
                     text = desc
                     textSize = 12f
-                    setTextColor(Color.parseColor("#7A8494"))
+                    setTextColor(palette.badge)
                 }
             )
         }
@@ -1148,16 +1221,18 @@ class SettingsActivity : Activity() {
         value: String,
         placeholder: String,
         password: Boolean = false,
+        viewId: Int = View.NO_ID,
     ): EditText {
         parent.addView(
             TextView(this).apply {
                 text = title
                 textSize = 14f
-                setTextColor(Color.parseColor("#5B6472"))
+                setTextColor(palette.sub)
                 setPadding(0, dp(10), 0, 0)
             }
         )
         val et = EditText(this).apply {
+            if (viewId != View.NO_ID) id = viewId
             // 顺序有讲究，三步都不能换：
             //   ① setSingleLine() —— 它内部会把输入类型重写成 SINGLE_LINE
             //   ② inputType      —— 放在 setSingleLine 之后，否则密码变「可见密码」
@@ -1172,7 +1247,8 @@ class SettingsActivity : Activity() {
             setText(value)
             this.hint = placeholder
             textSize = 15f
-            setTextColor(Color.parseColor("#171B23"))
+            setTextColor(palette.ink)
+            setHintTextColor(palette.muted)
         }
         parent.addView(
             et,
@@ -1193,6 +1269,18 @@ class SettingsActivity : Activity() {
         private const val REQ_IMPORT_CONFIG = 1003
         private const val REQ_EXPORT_DICT = 1004
         private const val REQ_IMPORT_DICT = 1005
+
+        // 固定视图 ID：切主题 recreate() 时由系统自动保留滚动位置与未保存的输入文本。
+        private const val ID_SCROLL = 0x10010001
+        private const val ID_CLOUD_ENDPOINT = 0x10010002
+        private const val ID_CLOUD_MODEL = 0x10010003
+        private const val ID_CLOUD_API_KEY = 0x10010004
+        private const val ID_CLOUD_TEMPERATURE = 0x10010005
+        private const val ID_ASR_ENDPOINT = 0x10010006
+        private const val ID_ASR_MODEL = 0x10010007
+        private const val ID_ASR_RESOURCE_ID = 0x10010008
+        private const val ID_ASR_API_KEY = 0x10010009
+        private const val ID_ASR_LANGUAGE = 0x1001000A
 
         /**
          * 备份文件的标识。

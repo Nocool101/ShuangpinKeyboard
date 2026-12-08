@@ -21,6 +21,9 @@ data class ImePalette(
     val badge: Int,
     val deadText: Int,
     val accent: Int,
+    val accentKeyBg: Int,
+    val accentKeyText: Int,
+    val accentKeyBadge: Int,
     val panelBg: Int,
     val panelSegBg: Int,
     val cardSurface: Int,
@@ -58,17 +61,20 @@ object ImeTheme {
         dark = false,
         bg = 0xFFE9EBF0.toInt(),
         keyBg = 0xFFFFFFFF.toInt(),
-        pressedBg = 0xFFDCE6FF.toInt(),
+        pressedBg = 0xFFC5D6FF.toInt(),
         actionBg = 0xFFDDE1E8.toInt(),
         deadBg = 0xFFE2E5EA.toInt(),
         keyBorder = 0xFFD8DCE4.toInt(),
-        deadBorder = 0xFFC9CED8.toInt(),
+        deadBorder = 0xFFD0D5DF.toInt(),
         ink = 0xFF171B23.toInt(),
         sub = 0xFF5B6472.toInt(),
         muted = 0xFF98A1B0.toInt(),
         badge = 0xFF7A8494.toInt(),
-        deadText = 0xFF7D8695.toInt(),
+        deadText = 0xFF9AA3B2.toInt(),
         accent = 0xFF2F6DF6.toInt(),
+        accentKeyBg = 0xFFE1EAFF.toInt(),
+        accentKeyText = 0xFF1545B8.toInt(),
+        accentKeyBadge = 0xFF3E6ED8.toInt(),
         panelBg = 0xFFE9EBF0.toInt(),
         panelSegBg = 0xFFE1E4EA.toInt(),
         cardSurface = 0xFFFFFFFF.toInt(),
@@ -115,6 +121,9 @@ object ImeTheme {
         badge = 0xFF8C96A8.toInt(),
         deadText = 0xFF565E6E.toInt(),
         accent = 0xFF4D85FF.toInt(),
+        accentKeyBg = 0xFF1E2D4A.toInt(),
+        accentKeyText = 0xFF9BC0FF.toInt(),
+        accentKeyBadge = 0xFF7CA4E8.toInt(),
         panelBg = 0xFF14161B.toInt(),
         panelSegBg = 0xFF1D2028.toInt(),
         cardSurface = 0xFF1F232B.toInt(),
@@ -149,6 +158,18 @@ object ImeTheme {
     fun isDark(config: Configuration): Boolean =
         (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-    fun palette(context: Context): ImePalette =
-        if (isDark(context.resources.configuration)) DARK else LIGHT
+    fun isDark(systemDark: Boolean, themeMode: String): Boolean = when (themeMode) {
+        ImeSettings.THEME_LIGHT -> false
+        ImeSettings.THEME_DARK -> true
+        else -> systemDark
+    }
+
+    fun isDark(config: Configuration, themeMode: String): Boolean =
+        isDark(isDark(config), themeMode)
+
+    fun palette(
+        context: Context,
+        themeMode: String = ImeSettings(context).themeMode,
+    ): ImePalette =
+        if (isDark(context.resources.configuration, themeMode)) DARK else LIGHT
 }
