@@ -360,7 +360,10 @@ SYL_TEXT.trim().split('\n').forEach(line=>{
   });
 });
 
-/* 零声母占位 → 第二键 → {fin, syl}（小鹤/自然码规则一致） */
+/* 零声母占位 → 条目（fin / syl）。
+   条目上的键名只是历史上按全拼第二字母写的，**不决定实际第二键**：
+   零声母也走「固定布局」——第二键由方案的韵母键表（SCHEMES.*.final）决定，
+   所以小鹤按 a+j 打「安」、自然码按 a+l 打「爱」。 */
 const ZERO_STAGE = {
   a:{a:{fin:'a',syl:'a'}, i:{fin:'ai',syl:'ai'}, n:{fin:'an',syl:'an'}, h:{fin:'ang',syl:'ang'}, o:{fin:'ao',syl:'ao'}},
   e:{e:{fin:'e',syl:'e'}, i:{fin:'ei',syl:'ei'}, n:{fin:'en',syl:'en'}, g:{fin:'eng',syl:'eng'}, r:{fin:'er',syl:'er'}},
@@ -582,7 +585,11 @@ function genericFinalLabelFull(scheme, key){
 function resolveFinals(scheme, firstKey){
   const out = new Map();
   if(ZERO_KEYS.includes(firstKey)){
-    Object.entries(ZERO_STAGE[firstKey]).forEach(([k,v])=>out.set(k,v));
+    // 固定布局：零声母也按方案里那个韵母的键位，不按全拼第二字母。
+    Object.entries(ZERO_STAGE[firstKey]).forEach(([,v])=>{
+      const k = scheme.final[v.fin];
+      if(k) out.set(k,v);
+    });
     return out;
   }
   const ini = initialByKey(scheme)[firstKey];
@@ -849,8 +856,10 @@ function renderCheck(){
 function encode(syl){
   const {ini,fin} = parseSyl(syl);
   if(ini===null){
-    const map={a:'aa',ai:'ai',an:'an',ang:'ah',ao:'ao',e:'ee',ei:'ei',en:'en',eng:'eg',er:'er',o:'oo',ou:'ou'};
-    return map[fin]||'';
+    // 零声母也走固定布局：首键 a/e/o 占位，第二键是方案里这个韵母的固定键
+    // （小鹤 安=aj，自然码 爱=al）。不另存全拼兼容表，否则界面上会出现两个键。
+    const entry = Object.entries(ZERO_STAGE).find(([,m])=>Object.values(m).some(v=>v.fin===fin));
+    return entry && SCHEME.final[fin] ? entry[0] + SCHEME.final[fin] : '';
   }
   const ik = (Object.entries(SCHEME.initial).find(([k])=>k===ini)||[ini,ini])[1];
   const fk = SCHEME.final[fin];

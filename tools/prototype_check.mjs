@@ -58,10 +58,11 @@ for (const [py, code] of [
   T(`编码 ${py}=${code}`, encode.call(null, py) === code, encode.call(null, py));
 }
 
-// 2. 零声母
+// 2. 零声母（固定布局：首键 a/e/o 占位，第二键是方案固定韵母键）
 for (const [py, code] of [
-  ['a', 'aa'], ['ai', 'ai'], ['an', 'an'], ['ang', 'ah'],
-  ['en', 'en'], ['eng', 'eg'], ['er', 'er'], ['ou', 'ou'],
+  ['a', 'aa'], ['ai', 'ad'], ['an', 'aj'], ['ang', 'ah'], ['ao', 'ac'],
+  ['e', 'ee'], ['ei', 'ew'], ['en', 'ef'], ['eng', 'eg'], ['er', 'er'],
+  ['o', 'oo'], ['ou', 'oz'],
 ]) {
   T(`零声母 ${py}=${code}`, encode.call(null, py) === code, encode.call(null, py));
 }
@@ -111,6 +112,13 @@ for (const [code, syl] of Object.entries(dec)) {
   if (!hit || hit.syl !== syl) unrev.push(`${code}=${syl} vs ${hit ? hit.syl : 'null'}`);
 }
 T('所有编码都可逆', unrev.length === 0, unrev.slice(0, 12).join(' | '));
+
+// 7.5 自然码零声母：第二键按自然码自己的韵母表（爱=al、奥=ak、欧=ob）
+api.setScheme('ziranma');
+for (const [py, code] of [['ai', 'al'], ['an', 'aj'], ['ang', 'ah'], ['ao', 'ak'], ['ou', 'ob']]) {
+  T(`自然码零声母 ${py}=${code}`, encode.call(null, py) === code, encode.call(null, py));
+}
+api.setScheme('xiaohe');
 
 // 8. 校验用例（两套方案）
 for (const [sid, scheme] of [['xiaohe', xh], ['ziranma', zr]]) {

@@ -80,6 +80,11 @@ class PinyinDataAuditTest {
             }
         }
         assertTrue("零声母打不出：$bad", bad.isEmpty())
+        // 固定布局：零声母第二键就是该韵母的固定键（安 = a+j，爱 = a+d）。
+        // 之前按全拼第二字母（安 = a+n），用户看到 an 标在 n 键上就不知道怎么按了。
+        assertEquals("aj", engine.encode("an"))
+        assertEquals("ad", engine.encode("ai"))
+        assertEquals("ac", engine.encode("ao"))
         // 入口键就是 a/e/o
         assertEquals("a", engine.encode("a")[0].toString())
         assertEquals("e", engine.encode("e")[0].toString())

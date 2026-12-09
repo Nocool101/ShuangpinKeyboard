@@ -39,6 +39,7 @@ $schemeIds   = @()
 $schemeNames = @{}
 $initials    = @()   # scheme, initial, key
 $finals      = @()   # scheme, final, key
+$finalKeyByScheme = @{}   # scheme -> final -> key（零声母第二键要从这里查）
 
 foreach ($m in $schemeRe.Matches($schemesBlock)) {
     $id   = $m.Groups[1].Value
@@ -48,9 +49,14 @@ foreach ($m in $schemeRe.Matches($schemesBlock)) {
     foreach ($p in [regex]::Matches($m.Groups[3].Value, $KV)) {
         $initials += "$id`t$($p.Groups[1].Value)`t$($p.Groups[2].Value)"
     }
+    $fk = @{}
     foreach ($p in [regex]::Matches($m.Groups[4].Value, $KV)) {
-        $finals += "$id`t$($p.Groups[1].Value)`t$($p.Groups[2].Value)"
+        $fin = $p.Groups[1].Value
+        $key = $p.Groups[2].Value
+        $finals += "$id`t$fin`t$key"
+        $fk[$fin] = $key
     }
+    $finalKeyByScheme[$id] = $fk
 }
 if ($schemeIds.Count -eq 0) { throw "SCHEMES 解析为空" }
 
@@ -71,6 +77,10 @@ Set-Content -Path (Join-Path $out 'finals.txt') -Value $sb.ToString() -Encoding 
 
 # ---------- 2. 零声母二段表 ----------
 # 结构: zeroKey:{ secondKey:{fin:'x',syl:'y'}, ... }
+#
+# 零声母也走**固定布局**：第一键是 a/e/o 占位，第二键就是该方案里这个韵母
+# 的固定键（小鹤 an→j，自然码 ai→l）。真源里条目上的键名只是历史上按全拼
+# 第二字母写的，**不参与抽取**——否则零声母会和固定布局两套键位互相矛盾。
 $zeroBlock = Get-Block $js 'const\s+ZERO_STAGE\s*=\s*\{([\s\S]*?)\n\};'
 $outerRe = [regex]"(\w+):\{(\w+:\{fin:'[^']+',syl:'[^']+'\}(?:,\s*\w+:\{fin:'[^']+',syl:'[^']+'\})*)\}"
 $innerRe = [regex]"(\w+):\{fin:'([^']+)',syl:'([^']+)'\}"
@@ -78,7 +88,11 @@ $zero = @()
 foreach ($id in $schemeIds) {
     foreach ($g in $outerRe.Matches($zeroBlock)) {
         foreach ($i in $innerRe.Matches($g.Groups[2].Value)) {
-            $zero += "$id`t$($g.Groups[1].Value)`t$($i.Groups[1].Value)`t$($i.Groups[2].Value)`t$($i.Groups[3].Value)"
+            $fin = $i.Groups[2].Value
+            $syl = $i.Groups[3].Value
+            $second = $finalKeyByScheme[$id][$fin]
+            if (-not $second) { throw "方案 $id 缺韵母 $fin 的键位，生成不了零声母第二键" }
+            $zero += "$id`t$($g.Groups[1].Value)`t$second`t$fin`t$syl"
         }
     }
 }

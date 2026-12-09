@@ -122,6 +122,29 @@ class KeyboardFaceTest {
     }
 
     @Test
+    fun `按 a 之后 an 在固定键 j 上`() {
+        // 用户真机反馈：输入「安」时 an 标在 n 键（全拼第二字母），
+        // 看着像键位错了。零声母也走固定布局：a+j = 安，a+d = 爱。
+        session.pressKey("a")
+        assertEquals(InputStage.FINAL, session.stage)
+
+        val j = face("j")
+        assertEquals("零声母 a 之后 j 键显示 an", "an", j.big)
+        assertEquals("角标是键位字母 j", "j", j.badge)
+        assertFalse("j 键在 a 后面是合法的", j.dead)
+        assertTrue(j.accent)
+
+        val d = face("d")
+        assertEquals("a 之后 d 键是 ai", "ai", d.big)
+        assertTrue(d.accent)
+
+        // 全拼第二字母的 n 不再作为零声母的韵母键，不能两头都标 an
+        val n = face("n")
+        assertTrue("a 之后 n 键应该灰掉", n.dead)
+        assertEquals("无效键退回通用提示（iao）", "iao", n.big)
+    }
+
+    @Test
     fun `退格回到声母位后键面也要跟着换回来`() {
         session.pressKey("n")
         assertEquals(InputStage.FINAL, session.stage)

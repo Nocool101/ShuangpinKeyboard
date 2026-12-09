@@ -1,6 +1,7 @@
 package com.shuangpin.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
@@ -68,9 +69,8 @@ class XiaoheLayoutTest {
     fun `换任何声母都不改变韵母的键位`() {
         // 这是「固定布局」的全部意义：按完声母之后，
         // 每个韵母还在它固定的那个键上——用户不用重新认位置。
-        //
-        // 零声母键（a/e/o）走自己的二段表，不在这条规则里。
-        for (initial in allKeys - ZERO_KEYS) {
+        // **零声母（a/e/o）也一样**：首键只是占位，第二键仍是固定韵母键。
+        for (initial in allKeys) {
             val resolved = engine.resolveFinals(initial)
             if (resolved.isEmpty()) continue
             for ((key, hit) in resolved) {
@@ -82,6 +82,34 @@ class XiaoheLayoutTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun `零声母也走固定韵母键`() {
+        // 用户真机反馈：输入「安」时 an 标在 n 键（全拼第二字母），
+        // 应该在它固定的韵母键上。固定布局对零声母不能例外：
+        // 安=a+j、爱=a+d、昂=a+h、奥=a+c，恩=e+f、欧=o+z。
+        val cases = listOf(
+            Triple("a", "a", "a"), Triple("a", "d", "ai"),
+            Triple("a", "j", "an"), Triple("a", "h", "ang"),
+            Triple("a", "c", "ao"),
+            Triple("e", "e", "e"), Triple("e", "w", "ei"),
+            Triple("e", "f", "en"), Triple("e", "g", "eng"),
+            Triple("e", "r", "er"),
+            Triple("o", "o", "o"), Triple("o", "z", "ou"),
+        )
+        for ((entry, key, fin) in cases) {
+            val hit = engine.resolveFinals(entry)[key]
+            assertNotNull("零声母 $entry + $key 应该可用", hit)
+            assertEquals("零声母 $fin 应该在 $key 键", fin, hit!!.fin)
+            assertEquals("零声母 $entry + $key 打出 $fin", fin, hit.syllable)
+        }
+
+        // 全拼第二字母那条路**不再保留**：a 之后 n 是灰的。
+        // 否则界面上 an 又会在 n 键标一次，用户又不知道该按哪个。
+        assertNull(engine.resolveFinals("a")["n"])
+        assertNull(engine.resolveFinals("e")["i"])
+        assertNull(engine.resolveFinals("o")["u"])
     }
 
     @Test

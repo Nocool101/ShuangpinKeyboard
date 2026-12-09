@@ -96,20 +96,32 @@ class EngineGoldenTest {
     }
 
     // ---------------------------------------------------------------
-    // 零声母（小鹤规则）
+    // 零声母（固定布局：首键 a/e/o 占位，第二键是该韵母的固定键位）
     // ---------------------------------------------------------------
 
+    /**
+     * 零声母也走**固定布局**：第一键 a/e/o 只是占位，第二键就是方案里
+     * 这个韵母的固定键——和有声母时完全一样。
+     *
+     * 之前这里按全拼第二字母（爱=AI、安=AN）。用户真机反馈「输入安时，
+     * an 显示在 n 键上，应该在它的固定韵母键上」——固定布局的承诺被零声母
+     * 破坏了，看着像两套键位。现在 安 = a + j，爱 = a + d。
+     */
     @Test
     fun `零声母编码`() {
         val cases = listOf(
             "a" to "aa",
-            "ai" to "ai",
-            "an" to "an",
+            "ai" to "ad",
+            "an" to "aj",
             "ang" to "ah",
-            "en" to "en",
+            "ao" to "ac",
+            "e" to "ee",
+            "ei" to "ew",
+            "en" to "ef",
             "eng" to "eg",
             "er" to "er",
-            "ou" to "ou",
+            "o" to "oo",
+            "ou" to "oz",
         )
         for ((pinyin, expected) in cases) {
             assertEquals("encode($pinyin)", expected, xiaohe.encode(pinyin))
@@ -151,19 +163,33 @@ class EngineGoldenTest {
     }
 
     /**
-     * 零声母编码现在由方案的 zeroStage 反推而来（原型里是另一份硬编码表）。
-     * 这条用例专门锁死两者一致，防止重构时悄悄跑偏。
+     * 零声母第二键必须等于方案的韵母固定键，**不另存一张全拼兼容表**。
+     *
+     * 两个方案各查一遍：小鹤 ai→d、an→j；自然码 ai→l、ao→k。
+     * 这样零声母和普通声母才是同一套肌肉记忆。
      */
     @Test
-    fun `零声母编码与原型硬编码表一致`() {
-        val jsHardcoded = mapOf(
-            "a" to "aa", "ai" to "ai", "an" to "an", "ang" to "ah", "ao" to "ao",
-            "e" to "ee", "ei" to "ei", "en" to "en", "eng" to "eg", "er" to "er",
-            "o" to "oo", "ou" to "ou",
+    fun `零声母第二键是方案固定韵母键`() {
+        val zeroFinals = listOf(
+            "a", "ai", "an", "ang", "ao",
+            "e", "ei", "en", "eng", "er",
+            "o", "ou",
         )
-        for ((fin, expected) in jsHardcoded) {
-            assertEquals("zero($fin)", expected, xiaohe.scheme.zeroInitialCodes[fin])
-            assertEquals("zero($fin)", expected, ziranma.scheme.zeroInitialCodes[fin])
+        val zeroEntry = mapOf(
+            "a" to "a", "ai" to "a", "an" to "a", "ang" to "a", "ao" to "a",
+            "e" to "e", "ei" to "e", "en" to "e", "eng" to "e", "er" to "e",
+            "o" to "o", "ou" to "o",
+        )
+        for (engine in listOf(xiaohe, ziranma)) {
+            for (fin in zeroFinals) {
+                val fixedKey = engine.scheme.finals[fin]
+                assertNotNull("${engine.scheme.name} 缺韵母 $fin 的键位", fixedKey)
+                assertEquals(
+                    "${engine.scheme.name} 零声母 $fin 应该是 ${zeroEntry[fin]}$fixedKey",
+                    zeroEntry[fin] + fixedKey,
+                    engine.scheme.zeroInitialCodes[fin],
+                )
+            }
         }
     }
 
@@ -506,11 +532,11 @@ class EngineGoldenTest {
     }
 
     @Test
-    fun `会话：零声母 a 加 i 得到爱`() {
+    fun `会话：零声母 a 加 d 得到爱`() {
         val session = InputSession(xiaohe)
         assertTrue(session.pressKey("a"))
         assertEquals(InputStage.FINAL, session.stage)
-        assertTrue(session.pressKey("i"))
+        assertTrue(session.pressKey("d"))
         assertEquals("ai", session.pinyin)
         assertEquals("爱", session.previewChars)
     }
