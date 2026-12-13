@@ -329,13 +329,15 @@ class SettingsActivity : Activity() {
                 "「固定小鹤」= 每个韵母永远在它那个键上（ao 在 c、ian 在 m、uang 在 l），\n" +
                     "换声母也不用重新认位置。\n" +
                     "「拇指优先」= 单手时把韵母聚到拇指那边，够得着，\n" +
-                    "但每换一个声母键位就换一套。"
+                    "但每换一个声母键位就换一套。\n" +
+                    "「不显韵母」= 按完声母后键盘不再切换显示韵母，减少界面跳变，适合盲打提速。"
             )
         )
         val finalGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val finalOptions = listOf(
             "固定小鹤（推荐）" to ImeSettings.FINAL_ARRANGE_FIXED,
             "拇指优先" to ImeSettings.FINAL_ARRANGE_THUMB,
+            "不显韵母（盲打提速）" to ImeSettings.FINAL_ARRANGE_HIDE,
         )
         val currentFinal = settings.finalArrange
         for ((label, value) in finalOptions) {

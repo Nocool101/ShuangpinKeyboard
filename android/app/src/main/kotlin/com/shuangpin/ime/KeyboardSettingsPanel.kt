@@ -38,7 +38,7 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         /** 选了新的键盘形态（`full` / `right` / `left`）。 */
         fun onLayoutChoice(value: String)
 
-        /** 选了新的韵母位排法（`fixed` / `thumb`）。 */
+        /** 选了新的韵母位排法（`fixed` / `thumb` / `hide`）。 */
         fun onFinalArrangeChoice(value: String)
 
         /** 键盘高度倍数变了（1.0 = 标准高度）。 */
@@ -221,44 +221,24 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
             "单手·右手" to ImeSettings.KEY_LAYOUT_RIGHT,
             "单手·左手" to ImeSettings.KEY_LAYOUT_LEFT,
         )
-        // 一行放不下三颗（「单手·右手」太宽），拆成两行
-        for (chunk in layoutOptions.chunked(2)) {
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            for ((label, value) in chunk) {
-                val chip = makeChip(label) {
-                    layoutValue = value
-                    refreshChips()
-                    listener?.onLayoutChoice(value)
-                }
-                layoutChips[value] = chip
-                row.addView(chip)
-            }
-            left.addView(row)
+        addChipGrid(left, layoutOptions, layoutChips) { value ->
+            layoutValue = value
+            refreshChips()
+            listener?.onLayoutChoice(value)
         }
 
         // ---- 左栏：韵母位排法 ----
         left.addView(sectionLabel("韵母位排法"))
-        val finalRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         val finalOptions = listOf(
             "固定小鹤" to ImeSettings.FINAL_ARRANGE_FIXED,
             "拇指优先" to ImeSettings.FINAL_ARRANGE_THUMB,
+            "不显韵母" to ImeSettings.FINAL_ARRANGE_HIDE,
         )
-        for ((label, value) in finalOptions) {
-            val chip = makeChip(label) {
-                finalValue = value
-                refreshChips()
-                listener?.onFinalArrangeChoice(value)
-            }
-            finalChips[value] = chip
-            finalRow.addView(chip)
+        addChipGrid(left, finalOptions, finalChips) { value ->
+            finalValue = value
+            refreshChips()
+            listener?.onFinalArrangeChoice(value)
         }
-        left.addView(finalRow)
 
         body.addView(
             left,
@@ -425,6 +405,35 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
         })
     }
 
+    private fun addChipGrid(
+        parent: LinearLayout,
+        options: List<Pair<String, String>>,
+        chipMap: MutableMap<String, TextView>,
+        onSelect: (String) -> Unit,
+    ) {
+        // 一行放两颗，超过自动换行；避免挤在同一行里文字换行撑高面板
+        options.chunked(2).forEachIndexed { rowIdx, chunk ->
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            for ((label, value) in chunk) {
+                val chip = makeChip(label) { onSelect(value) }
+                chipMap[value] = chip
+                row.addView(chip)
+            }
+            parent.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).also {
+                    if (rowIdx > 0) it.topMargin = dp(4f).toInt()
+                },
+            )
+        }
+    }
+
     private fun makeChip(text: String, onClick: () -> Unit): TextView = TextView(context).apply {
         this.text = text
         textSize = 12f
@@ -485,16 +494,13 @@ class KeyboardSettingsPanel(context: Context) : FrameLayout(context) {
 
     /** 把「选中的」那几颗点成蓝底白字，其余是灰底黑字。 */
     private fun refreshChips() {
-        for ((value, chip) in layoutChips) {
-            val on = value == layoutValue
-            chip.setTextColor(if (on) Color.WHITE else palette.ink)
-            chip.background = GradientDrawable().apply {
-                cornerRadius = dp(8f)
-                setColor(if (on) palette.accent else palette.chipNeutralBg)
-            }
-        }
-        for ((value, chip) in finalChips) {
-            val on = value == finalValue
+        refreshChipGroup(layoutChips, layoutValue)
+        refreshChipGroup(finalChips, finalValue)
+    }
+
+    private fun refreshChipGroup(chips: Map<String, TextView>, selected: String) {
+        for ((value, chip) in chips) {
+            val on = value == selected
             chip.setTextColor(if (on) Color.WHITE else palette.ink)
             chip.background = GradientDrawable().apply {
                 cornerRadius = dp(8f)

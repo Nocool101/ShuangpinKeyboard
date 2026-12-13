@@ -117,6 +117,7 @@ class ImeSettings(context: Context) {
      * 韵母位的排法：
      * - `fixed`（默认）：**小鹤双拼标准布局**——每个韵母永远在它那个键上
      * - `thumb`：单手模式下把韵母聚到拇指那一侧（按常用度重排）
+     * - `hide`：按完声母后不再切换显示韵母（保持声母位键面，适合盲打提速）
      *
      * 默认选 `fixed`：用户反馈「目前的布局不容易记忆」。
      * 重排过的那套每换一个声母就要重新认一遍键位，
@@ -496,6 +497,9 @@ class ImeSettings(context: Context) {
 
         /** 韵母位按拇指侧重排。 */
         const val FINAL_ARRANGE_THUMB = "thumb"
+
+        /** 按完声母后不再切换显示韵母（盲打提速）。 */
+        const val FINAL_ARRANGE_HIDE = "hide"
 
         /**
          * 用户自学习词库的文件名（放在应用私有目录里）。

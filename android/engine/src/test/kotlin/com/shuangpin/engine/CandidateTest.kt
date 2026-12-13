@@ -275,4 +275,106 @@ class CandidateTest {
         assertEquals(items, Candidates.promote(emptyList(), items))
         assertEquals(items, Candidates.promote(listOf("不存在"), items))
     }
+
+    @Test
+    fun `按一次零声母单韵母键即显示单字候选且可继续接第二键`() {
+        session.pressKey("a")
+        assertEquals("a", session.tentativeZeroSyllable)
+        val cands = Candidates.build(engine, session)
+        assertTrue("按一次 a 就应显示单字候选", cands.isNotEmpty())
+        assertEquals("第一候选应为「啊」", "啊", cands.first().text)
+        assertTrue("单字候选中应包含「阿」", cands.any { it.text == "阿" && it.pinyin == "a" && it.consumed == 1 })
+
+        // 继续按 n 应顺畅切到 an（「安」等）
+        assertTrue(session.pressKey("n"))
+        assertEquals(null, session.tentativeZeroSyllable)
+        assertEquals("an", session.pinyin)
+        val anCands = Candidates.build(engine, session)
+        assertTrue("接按 n 后应切到 an 候选", anCands.any { it.text == "安" })
+
+        // 普通声母只按一下时应给出该声母下的高频字词联想，且不算零声母单韵母
+        val s2 = InputSession(engine)
+        s2.pressKey("b")
+        assertEquals(null, s2.tentativeZeroSyllable)
+        assertEquals("b", s2.tentativeInitial)
+        val bCands = Candidates.build(engine, s2)
+        assertTrue("按下声母 b 应能联想候选", bCands.isNotEmpty())
+        assertTrue("b 的候选中应包含高频单字「不」", bCands.any { it.text == "不" })
+    }
+
+    @Test
+    fun `单按声母和句末声母均能联想对应候选词`() {
+        // 1. 只按 k：应包含声母 k 的高频字和词（如「看」「可以」「看见」）
+        val sk = InputSession(engine)
+        sk.pressKey("k")
+        assertEquals("k", sk.tentativeInitial)
+        val kCands = Candidates.build(engine, sk)
+        assertTrue("按下 k 后应有候选", kCands.isNotEmpty())
+        assertTrue("按下 k 后应能看到「看见」", kCands.any { it.text == "看见" })
+        assertTrue("按下 k 后应能看到「可以」", kCands.any { it.text == "可以" })
+
+        // 2. 输入 kan + j (k j j)：候选区应包含「看见」，且排在最前
+        val skanj = InputSession(engine)
+        for (c in "kjj") skanj.pressKey(c.toString())
+        assertEquals("kan", skanj.pinyin)
+        assertEquals("j", skanj.tentativeInitial)
+        val kanjCands = Candidates.build(engine, skanj)
+        assertTrue("kanj 候选不应为空", kanjCands.isNotEmpty())
+        assertEquals("kanj 第一候选应为「看见」", "看见", kanjCands.first().text)
+
+        // 3. 长句末尾：wo + kan + j (w o k j j) -> 应联想出「我看见」
+        val swokanj = InputSession(engine)
+        for (c in "wokjj") swokanj.pressKey(c.toString())
+        val wokanjCands = Candidates.build(engine, swokanj)
+        assertTrue("wokanj 候选应包含「我看见」", wokanjCands.any { it.text == "我看见" })
+
+        // 4. 声母 z 不得串音混入 zh 词条（如「中国」「知道」）
+        val sz = InputSession(engine)
+        sz.pressKey("z")
+        val zCands = Candidates.build(engine, sz)
+        assertTrue("z 候选不应为空", zCands.isNotEmpty())
+        assertTrue("z 不应混入「中国」", zCands.none { it.text == "中国" || it.text == "知道" })
+    }
+
+    @Test
+    fun `整句末尾或中间按零声母单韵母键时也显示完整候选并可上屏`() {
+        // 先输入 "wo men shi da" (w o m f u i d a)，再按一次 e
+        type("womfuidae")
+        assertEquals(InputStage.FINAL, session.stage)
+        assertEquals("e", session.tentativeZeroSyllable)
+        assertEquals("womenshidae", session.effectivePinyin)
+        assertEquals(listOf("wo", "men", "shi", "da", "e"), session.effectiveSyllables)
+
+        val cands = Candidates.build(engine, session)
+        assertTrue("候选应包含末尾 e 对应的字", cands.isNotEmpty())
+        val firstSentence = cands.first { it.kind == CandidateKind.SENTENCE }.text
+        assertTrue("整句候选应包含前四字「我们是大」且长度为5：$firstSentence", firstSentence.startsWith("我们是大") && firstSentence.length == 5)
+        assertTrue("末尾单字候选中应有「饿」", cands.any { it.kind == CandidateKind.CHAR && it.pinyin == "e" && it.text == "饿" })
+
+        // 若再按 n（e -> en），应顺畅切到 en
+        val sNext = InputSession(engine)
+        for (c in "womfuidaen") sNext.pressKey(c.toString())
+        assertEquals(null, sNext.tentativeZeroSyllable)
+        assertEquals("womenshidaen", sNext.effectivePinyin)
+
+        // 若不按第二键直接 commitTop，应整句上屏（5字）
+        val sCommit = InputSession(engine)
+        for (c in "womfuidae") sCommit.pressKey(c.toString())
+        val top = sCommit.commitTop()
+        assertTrue("直接上屏应包含5个字，实际=$top", top != null && top.startsWith("我们是大") && top.length == 5)
+        assertEquals(InputStage.INITIAL, sCommit.stage)
+        assertTrue(sCommit.effectivePending.isEmpty())
+
+        // 点选前面分组「我们」(consumed=2) 时，后面的 "shidae" 与待定 e 应继续保留
+        val sPrefix = InputSession(engine)
+        for (c in "womfuidae") sPrefix.pressKey(c.toString())
+        sPrefix.commitPrefix("我们", 2)
+        assertEquals("shidae", sPrefix.effectivePinyin)
+        assertEquals("e", sPrefix.tentativeZeroSyllable)
+
+        // 点选覆盖到末尾「鹅」(consumed=5) 时，整个会话应清空
+        sPrefix.commitPrefix("是大鹅", 3)
+        assertEquals("", sPrefix.effectivePinyin)
+        assertEquals(InputStage.INITIAL, sPrefix.stage)
+    }
 }

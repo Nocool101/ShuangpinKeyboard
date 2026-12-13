@@ -542,6 +542,39 @@ class EngineGoldenTest {
     }
 
     @Test
+    fun `会话：零声母全拼直输 a 加 n 得到安 且固定键位仍可用`() {
+        val cases = listOf(
+            listOf("a", "n") to "an",
+            listOf("a", "i") to "ai",
+            listOf("a", "o") to "ao",
+            listOf("e", "i") to "ei",
+            listOf("e", "n") to "en",
+            listOf("o", "u") to "ou",
+            // 原有固定韵母键位继续保持可用
+            listOf("a", "j") to "an",
+            listOf("a", "d") to "ai",
+            listOf("a", "c") to "ao",
+            listOf("e", "w") to "ei",
+            listOf("e", "f") to "en",
+            listOf("o", "z") to "ou",
+        )
+        for ((keys, expectedSyl) in cases) {
+            val session = InputSession(xiaohe)
+            assertTrue("第一键 ${keys[0]} 应成功", session.pressKey(keys[0]))
+            assertTrue("第二键 ${keys[1]} 应被 acceptsFinalKey 接受", session.acceptsFinalKey(keys[1]))
+            assertTrue("第二键 ${keys[1]} 应成功", session.pressKey(keys[1]))
+            assertEquals("按键 ${keys.joinToString("")} 应打出 $expectedSyl", expectedSyl, session.pinyin)
+            assertEquals(expectedSyl, xiaohe.decode(keys.joinToString("")))
+        }
+
+        // 非法第二键仍拒绝
+        val badSession = InputSession(xiaohe)
+        assertTrue(badSession.pressKey("a"))
+        assertFalse(badSession.acceptsFinalKey("b"))
+        assertFalse(badSession.pressKey("b"))
+    }
+
+    @Test
     fun `会话：整体认读 y 加 t 得到月`() {
         val session = InputSession(xiaohe)
         assertTrue(session.pressKey("y"))

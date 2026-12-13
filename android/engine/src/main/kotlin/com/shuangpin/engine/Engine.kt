@@ -64,8 +64,9 @@ object KeyboardFaces {
         stage: InputStage,
         finals: Map<String, FinalHit>,
         key: String,
+        showFinals: Boolean = true,
     ): KeyFace {
-        if (stage == InputStage.FINAL) {
+        if (stage == InputStage.FINAL && showFinals) {
             val hit = finals[key]
             if (hit != null) {
                 // 韵母位：主标签就是这个键在当前声母下的**韵母**（用户要读的就是它），
@@ -90,6 +91,18 @@ object KeyboardFaces {
 
         // 声母位：主标签是声母（对绝大多数键来说就等于字母本身）
         val initial = scheme.initialByKey[key]
+        if (!showFinals) {
+            // 不显韵母模式：主标签始终展示键位字母（含 u/i/v/a/e/o），
+            // sh/ch/zh/零 与韵母提示下沉到副标签并以弱化样式绘制。
+            val sub = when {
+                ZERO_KEYS.contains(key) -> "零"
+                initial == "zh" || initial == "ch" || initial == "sh" -> initial
+                initial == "y" || initial == "w" -> "整体认读"
+                else -> Display.initialSlotLabel(scheme, key)
+            }
+            return KeyFace(big = key, sub = sub, badge = null, dead = false, accent = false)
+        }
+
         val big = when {
             ZERO_KEYS.contains(key) -> "零"
             initial == "zh" || initial == "ch" || initial == "sh" -> initial
@@ -536,6 +549,64 @@ object Candidates {
         // 词库是 @Volatile 的，中间换库就地对不上了——一次查拿齐。
         val dictionary = engine.dictionary
 
+        val effPending = session.effectivePending
+        val syllables = session.effectiveSyllables
+        val halfInitial = session.tentativeInitial
+        if (syllables.isEmpty()) {
+            return if (halfInitial != null) {
+                buildInitialOnly(engine, session, halfInitial, maxPhrase, maxChar, userDict)
+            } else {
+                emptyList()
+            }
+        }
+        val effPinyin = session.effectivePinyin
+        val baseOut = buildForSyllables(
+            engine = engine,
+            session = session,
+            effPending = effPending,
+            syllables = syllables,
+            effPinyin = effPinyin,
+            maxPhrase = maxPhrase,
+            maxExtension = maxExtension,
+            maxChar = maxChar,
+            maxGroupWord = maxGroupWord,
+            includeCorrections = includeCorrections,
+            userDict = userDict,
+            contextPinyin = contextPinyin,
+            contextText = contextText,
+        )
+        if (halfInitial == null || session.insertAt != effPending.size) return baseOut
+        return prependTrailingInitial(
+            engine = engine,
+            session = session,
+            effSyllables = syllables,
+            effPinyin = effPinyin,
+            halfInitial = halfInitial,
+            baseOut = baseOut,
+            maxPhrase = maxPhrase,
+            userDict = userDict,
+        )
+    }
+
+    private fun buildForSyllables(
+        engine: PinyinEngine,
+        session: InputSession,
+        effPending: List<FinalHit>,
+        syllables: List<String>,
+        effPinyin: String,
+        maxPhrase: Int,
+        maxExtension: Int,
+        maxChar: Int,
+        maxGroupWord: Int,
+        includeCorrections: Boolean,
+        userDict: UserDict?,
+        contextPinyin: String?,
+        contextText: String?,
+    ): List<Candidate> {
+        var out: List<Candidate> = ArrayList<Candidate>()
+        val seen = HashSet<String>()
+        val dictionary = engine.dictionary
+
         // ⓪ 用户自学习词：用户**明确点过**的词排最前（按最近选择顺序）。
         // 词库里没有的词（「炼气士」）也能进候选栏——这正是自学习词库的意义。
         //
@@ -547,7 +618,7 @@ object Candidates {
         // 默认上屏（空格打第一候选）**不再学习**（见 App 层的 commitTopCandidate），
         // 所以不会把每个常用词都变成 USER 候选。
         if (userDict != null) {
-            for (entry in userDict.lookup(session.pinyin)) {
+            for (entry in userDict.lookup(effPinyin)) {
                 if (entry.word.isEmpty()) continue
                 if (seen.add(entry.word)) out += Candidate(entry.word, CandidateKind.USER)
             }
@@ -566,7 +637,7 @@ object Candidates {
         //    所以纠错候选可以顶到它前面——条件见 [HOIST_MAX_SCORE]。
         //
         //    一次查拿齐文本和分数（词库是 @Volatile 的，中间换库就地对不上了）。
-        val exactCand = dictionary.phrases.top(session.pinyin)
+        val exactCand = dictionary.phrases.top(effPinyin)
         // **单音节只认单字**。
         //
         // 词库按「连写」建索引：「西安」（xi'an）的键是 "xian"，
@@ -577,7 +648,7 @@ object Candidates {
         // 单音节输入 → 要单字；想打「西安」应该打**两个音节**（xi + an）。
         // 多音节时词库的整串命中照旧（那才是整句候选价值的来源）。
         val exactText = exactCand?.text?.takeIf {
-            session.pending.size > 1 || it.length == 1
+            effPending.size > 1 || it.length == 1
         }
         val exactScore = if (exactText != null) exactCand?.score ?: 0 else 0
 
@@ -588,7 +659,7 @@ object Candidates {
         // **长句里的错字由 [Corrections] 负责**——那个计算不便宜，
         // 放在后台跑（见 App 层），结果到了再补进候选栏。
         val corrections = if (includeCorrections) {
-            Typos.corrections(dictionary, engine.table, session.pending.map { it.syllable ?: "" })
+            Typos.corrections(dictionary, engine.table, syllables)
         } else {
             emptyList()
         }
@@ -605,7 +676,6 @@ object Candidates {
             }
         }
 
-        val syllables = session.pending.map { it.syllable ?: "" }
         val ctxText = contextText?.takeIf { it.isNotEmpty() }.orEmpty()
         val ctxSentenceWords = if (syllables.size > 1) {
             engine.segmentWords(syllables, contextPrefix = ctxText)
@@ -613,7 +683,7 @@ object Candidates {
             emptyList()
         }
         val sentence = if (syllables.size <= 1) {
-            session.sentence
+            session.effectiveSentence
         } else {
             ctxSentenceWords.joinToString("")
         }
@@ -646,8 +716,8 @@ object Candidates {
         //
         // **只处理单音节**：多音节整句里的单字片段不能跟着偏好走（
         // 否则用户挑过一次生僻字，整句候选会全跑偏，见 [candidateCharListPreferred]）。
-        if (session.pending.size == 1) {
-            val syl = session.pending[0].syllable
+        if (session.tentativeZeroSyllable == null && effPending.size == 1) {
+            val syl = effPending[0].syllable
             if (syl != null) {
                 // **用户选过的单字按「最近选择」顺序全部排在最前**
                 //（用户要求：第一个是上次选的，第二个是上上次选的……）。
@@ -661,7 +731,7 @@ object Candidates {
         }
 
         // ② 整句候选（分词后拼起来）
-        val sentenceSpans = if (sentence.isNotEmpty() && session.pending.size >= 4) {
+        val sentenceSpans = if (sentence.isNotEmpty() && effPending.size >= 4) {
             engine.segmentWordSpans(syllables, contextPrefix = ctxText)
         } else {
             emptyList()
@@ -669,6 +739,16 @@ object Candidates {
         val pureLongIdioms = sentenceSpans.isNotEmpty() && sentenceSpans.all { it.count >= 4 }
         if (sentence.isNotEmpty() && seen.add(sentence)) {
             out += Candidate(sentence, CandidateKind.SENTENCE, exact = pureLongIdioms)
+        }
+        if (session.tentativeZeroSyllable != null && effPending.size == 1) {
+            val syl = effPending[0].syllable
+            if (syl != null) {
+                for (p in engine.charPreference?.lookup(syl).orEmpty()) {
+                    if (p in engine.candidateCharList(syl) && seen.add(p)) {
+                        out += Candidate(p, CandidateKind.CHAR, pinyin = syl, exact = true)
+                    }
+                }
+            }
         }
 
         // ③ **分组候选**：按音节分组，一组一组往后排。
@@ -683,7 +763,7 @@ object Candidates {
         //
         // 分组 = 分词结果（[SegmentUnit]）：「bei feng」一组、「juan di」一组。
         // 每组给：这一组拼音串在词库里的命中（+ 分词结果本身），然后是组里每个音节的字。
-        val groups = engine.segmentGroups(session.pending.map { it.syllable ?: "" })
+        val groups = engine.segmentGroups(syllables)
         if (groups.isNotEmpty()) {
             // 每个音节分到几个字：总数摊平，谁也不挨饿
             // （以前是「最后一个音节的字排前面」，前面的音节分不到——
@@ -745,25 +825,25 @@ object Candidates {
         val altSentences = if (syllables.size > 1) {
             engine.segmentSentences(syllables, contextPrefix = ctxText)
         } else {
-            session.alternativeSentences
+            session.effectiveAlternativeSentences
         }
         for (alt in altSentences) {
             if (seen.add(alt)) out += Candidate(alt, CandidateKind.SENTENCE_ALT)
         }
 
         // ⑤ 整串在词库里的其它命中
-        for (word in session.phraseCandidates.take(maxPhrase)) {
+        for (word in session.effectivePhraseCandidates.take(maxPhrase)) {
             if (seen.add(word)) out += Candidate(word, CandidateKind.WORD)
         }
 
         // ⑥ 分出来的各个词
-        val wordList = if (syllables.size > 1) ctxSentenceWords else session.segmentWords
+        val wordList = if (syllables.size > 1) ctxSentenceWords else session.effectiveSegmentWords
         for (word in wordList.take(maxPhrase)) {
             if (seen.add(word)) out += Candidate(word, CandidateKind.WORD)
         }
 
         // ⑦ 长词扩展（联想）：「你好」之外再给「你好吗」「你好啊」
-        for (cand in engine.extensions(session.pinyin, maxExtension)) {
+        for (cand in engine.extensions(effPinyin, maxExtension)) {
             if (seen.add(cand.text)) out += Candidate(cand.text, CandidateKind.EXTENSION)
         }
 
@@ -781,13 +861,13 @@ object Candidates {
                 dictionary = dictionary,
                 prevPinyin = contextPinyin,
                 prevText = contextText,
-                curPinyin = session.pinyin,
-                curSyllables = session.pending.size,
+                curPinyin = effPinyin,
+                curSyllables = effPending.size,
             )
             if (tails.isNotEmpty()) {
                 out = promoteContext(tails, out)
-            } else if (session.pending.size == 1) {
-                val syl = session.pending[0].syllable
+            } else if (effPending.size == 1) {
+                val syl = effPending[0].syllable
                 if (syl != null && engine.charPreference?.lookup(syl).isNullOrEmpty()) {
                     val bigramChar = Context.bigramBoundaryChar(dictionary, contextText, syl)
                     if (bigramChar != null) {
@@ -797,6 +877,177 @@ object Candidates {
             }
         }
         return out
+    }
+
+    /**
+     * 只按了一个声母（尚未输入韵母）时的联想候选：
+     * 用户词库前缀命中 + 该声母下最高频单字 + 高频词组 + 其余常见单字。
+     */
+    private fun buildInitialOnly(
+        engine: PinyinEngine,
+        session: InputSession,
+        halfInitial: String,
+        maxPhrase: Int,
+        maxChar: Int,
+        userDict: UserDict?,
+    ): List<Candidate> {
+        val out = ArrayList<Candidate>()
+        val seen = HashSet<String>()
+        val dictionary = engine.dictionary
+
+        for (entry in lookupUserPrefix(userDict, "", halfInitial)) {
+            if (seen.add(entry.word)) out += Candidate(entry.word, CandidateKind.USER)
+        }
+
+        val chars = topCharsForInitial(engine, session, halfInitial, maxChar)
+        val firstChar = chars.firstOrNull()
+        if (firstChar != null && seen.add(firstChar.first)) {
+            out += Candidate(firstChar.first, CandidateKind.SENTENCE)
+        }
+
+        val phrases = dictionary.phrases.topForInitial(
+            initial = halfInitial,
+            limit = (maxPhrase * 2).coerceAtLeast(12),
+        ) { dictionary.charRankScore(it) }
+        for (p in phrases) {
+            if (p.text.length >= 2 && seen.add(p.text)) {
+                out += Candidate(p.text, CandidateKind.EXTENSION)
+            }
+        }
+
+        for ((ch, syl) in chars) {
+            if (seen.add(ch)) out += Candidate(ch, CandidateKind.CHAR, pinyin = syl)
+        }
+        return out
+    }
+
+    /**
+     * 已有完整音节 + 末尾新按了一个声母（如 `kan` + `j`）时的整句/整词联想。
+     *
+     * 优先给出「全串 + 声母」命中的词（`kanj` → 「看见」），其次尝试末尾音节拼上声母
+     * （`wo` + `kanj` → 「我看见」），再附带基础句拼接该声母常用字，最后保留原候选。
+     */
+    private fun prependTrailingInitial(
+        engine: PinyinEngine,
+        session: InputSession,
+        effSyllables: List<String>,
+        effPinyin: String,
+        halfInitial: String,
+        baseOut: List<Candidate>,
+        maxPhrase: Int,
+        userDict: UserDict?,
+    ): List<Candidate> {
+        val dictionary = engine.dictionary
+        val legalSyllables = session.finals.values.mapNotNull { it.syllable }.distinct()
+        val head = ArrayList<Candidate>()
+        val seen = HashSet<String>()
+
+        for (entry in lookupUserPrefix(userDict, effPinyin, halfInitial)) {
+            if (seen.add(entry.word)) head += Candidate(entry.word, CandidateKind.USER)
+        }
+
+        val direct = dictionary.phrases.topForPrefixInitial(
+            prefix = effPinyin,
+            initial = halfInitial,
+            legalSyllables = legalSyllables,
+            preferredLen = effSyllables.size + 1,
+            limit = maxPhrase.coerceAtLeast(8),
+        ) { dictionary.charRankScore(it) }
+        for (p in direct) {
+            if (seen.add(p.text)) {
+                head += Candidate(p.text, CandidateKind.SENTENCE)
+            }
+        }
+
+        if (effSyllables.size >= 2) {
+            val tailWindow = minOf(2, effSyllables.size - 1)
+            for (len in tailWindow downTo 1) {
+                val prefixCount = effSyllables.size - len
+                val prefixWords = engine.segmentWords(effSyllables.subList(0, prefixCount)).joinToString("")
+                if (prefixWords.isEmpty()) continue
+                val tailPinyin = effSyllables.subList(prefixCount, effSyllables.size).joinToString("")
+                val tailHits = dictionary.phrases.topForPrefixInitial(
+                    prefix = tailPinyin,
+                    initial = halfInitial,
+                    legalSyllables = legalSyllables,
+                    preferredLen = len + 1,
+                    limit = 6,
+                ) { dictionary.charRankScore(it) }
+                for (t in tailHits) {
+                    val combined = prefixWords + t.text
+                    if (seen.add(combined)) {
+                        head += Candidate(combined, CandidateKind.EXTENSION)
+                    }
+                }
+            }
+        }
+
+        val baseSentence = baseOut.firstOrNull { it.kind == CandidateKind.SENTENCE }?.text
+            ?: session.effectiveSentence
+        if (baseSentence.isNotEmpty()) {
+            val tailChars = topCharsForInitial(engine, session, halfInitial, limit = 4)
+            for ((ch, _) in tailChars) {
+                val combined = baseSentence + ch
+                if (seen.add(combined)) {
+                    head += Candidate(combined, CandidateKind.EXTENSION)
+                }
+            }
+        }
+
+        if (head.isEmpty()) return baseOut
+        val merged = ArrayList<Candidate>(head.size + baseOut.size)
+        merged.addAll(head)
+        for (c in baseOut) {
+            if (seen.add(c.text)) merged += c
+        }
+        return merged
+    }
+
+    private fun lookupUserPrefix(
+        userDict: UserDict?,
+        prefix: String,
+        initial: String,
+        limit: Int = 6,
+    ): List<UserEntry> {
+        if (userDict == null || initial.isEmpty()) return emptyList()
+        val fullPrefix = prefix + initial
+        val excludeH = initial.length == 1 && (initial[0] == 'z' || initial[0] == 'c' || initial[0] == 's')
+        val out = ArrayList<UserEntry>(limit)
+        for (entry in userDict.all()) {
+            if (entry.pinyin.length <= fullPrefix.length) continue
+            if (!entry.pinyin.startsWith(fullPrefix)) continue
+            if (excludeH && entry.pinyin[fullPrefix.length] == 'h') continue
+            out += entry
+            if (out.size >= limit) break
+        }
+        return out
+    }
+
+    private fun topCharsForInitial(
+        engine: PinyinEngine,
+        session: InputSession,
+        halfInitial: String,
+        limit: Int,
+    ): List<Pair<String, String>> {
+        val legalSyllables = session.finals.values.mapNotNull { it.syllable }.distinct()
+        val scored = ArrayList<Triple<String, String, Int>>()
+        val dictionary = engine.dictionary
+        for (syl in legalSyllables) {
+            if (!syl.startsWith(halfInitial)) continue
+            val prefs = engine.charPreference?.lookup(syl).orEmpty()
+            for (p in prefs.take(2)) {
+                scored += Triple(p, syl, Int.MAX_VALUE / 2)
+            }
+            for (c in dictionary.charCandidates(syl).take(2)) {
+                if (c.score <= 0 && scored.size >= limit) continue
+                scored += Triple(c.text, syl, c.score)
+            }
+        }
+        return scored
+            .sortedByDescending { it.third }
+            .distinctBy { it.first }
+            .take(limit)
+            .map { it.first to it.second }
     }
 
     /**
@@ -1033,6 +1284,34 @@ class PinyinEngine(
     }
 
     /**
+     * 给定第一键与第二键，解析选中的韵母/音节。
+     *
+     * 先查 [finals] 里的固定键位；对于零声母入口（a/e/o），额外兼容两字母零声母音节的
+     * 全拼第二字母（ai=a+i、an=a+n、ao=a+o、ei=e+i、en=e+n、ou=o+u），
+     * 让习惯标准小鹤直输或使用「不显韵母」盲打时都能直接打出，同时不改变视觉韵母位的固定展示。
+     */
+    fun resolveFinalHit(
+        firstKey: String?,
+        secondKey: String,
+        finals: Map<String, FinalHit>,
+    ): FinalHit? {
+        finals[secondKey]?.let { return it }
+        if (firstKey != null && ZERO_KEYS.contains(firstKey)) {
+            val syl = firstKey + secondKey
+            if (table.zeroSyllables[syl] == syl) {
+                return FinalHit(
+                    fin = syl,
+                    finals = listOf(syl),
+                    syllable = syl,
+                    initialPinyin = "",
+                    initialKey = null,
+                )
+            }
+        }
+        return null
+    }
+
+    /**
      * 声母那一部分的拼音。
      *
      * 「zh/ch/sh」是两个字母，其余是一个字母——声母的拼音就是它自己。
@@ -1061,7 +1340,8 @@ class PinyinEngine(
      */
     fun decode(code: String): String? {
         if (code.length != 2) return null
-        val hit = resolveFinals(code[0].toString())[code[1].toString()] ?: return null
+        val firstKey = code[0].toString()
+        val hit = resolveFinalHit(firstKey, code[1].toString(), resolveFinals(firstKey)) ?: return null
         return hit.syllable
     }
 
@@ -1638,6 +1918,87 @@ class InputSession(private val engine: PinyinEngine) {
     val pinyin: String get() = pending.joinToString("") { it.syllable ?: "" }
 
     /**
+     * 当前是否处于「零声母单韵母（a/e/o）待定」状态：
+     * 刚按完第一键（a/e/o），可先在句子/单字里展示对应单韵母候选并直接上屏；
+     * 若继续按第二键（如 a+a、a+n、a+j、e+e），则正常转入完整音节。
+     */
+    val tentativeZeroSyllable: String?
+        get() = if (stage == InputStage.FINAL && firstKey in ZERO_KEYS) {
+            firstKey?.takeIf { engine.table.zeroSyllables[it] == it }
+        } else {
+            null
+        }
+
+    /**
+     * 当前是否处于「非零声母已按、韵母待定」状态（如刚按下 k、j、sh）。
+     * 返回声母拼音（如 "k"、"j"、"sh"）；零声母或非 FINAL 阶段返回 null。
+     */
+    val tentativeInitial: String?
+        get() {
+            if (stage != InputStage.FINAL) return null
+            val fk = firstKey ?: return null
+            if (ZERO_KEYS.contains(fk)) return null
+            return engine.scheme.initialByKey[fk] ?: fk
+        }
+
+    /** 包含待定零声母单韵母在内的有效音节列表（用于候选装配与整句上屏）。 */
+    val effectivePending: List<FinalHit>
+        get() {
+            val z = tentativeZeroSyllable ?: return pending
+            val hit = FinalHit(
+                fin = z,
+                finals = listOf(z),
+                syllable = z,
+                initialPinyin = "",
+                initialKey = null,
+            )
+            val pos = insertAt.coerceIn(0, pending.size)
+            return buildList(pending.size + 1) {
+                for (i in 0 until pos) add(pending[i])
+                add(hit)
+                for (i in pos until pending.size) add(pending[i])
+            }
+        }
+
+    /** 有效音节的拼音列表。 */
+    val effectiveSyllables: List<String>
+        get() = effectivePending.map { it.syllable ?: "" }
+
+    /** 有效拼音串（含待定零声母单韵母）。 */
+    val effectivePinyin: String
+        get() = effectiveSyllables.joinToString("")
+
+    /** 把待定零声母单韵母落盘为正式音节（进入笔画辅码等需要实音节的模式前调用）。 */
+    fun commitTentativeZero(): Boolean {
+        val z = tentativeZeroSyllable ?: return false
+        return chooseFinal(z)
+    }
+
+    /** 有效整句切分词。 */
+    val effectiveSegmentWords: List<String>
+        get() = engine.segmentWords(effectiveSyllables)
+
+    /** 有效整句备选切分。 */
+    val effectiveAlternativeSentences: List<String>
+        get() = engine.segmentSentences(effectiveSyllables)
+
+    /** 有效整串候选词。 */
+    val effectivePhraseCandidates: List<String>
+        get() = engine.phraseCandidates(effectivePinyin)
+
+    /** 有效整句候选。 */
+    val effectiveSentence: String
+        get() {
+            val syls = effectiveSyllables
+            if (syls.isEmpty()) return ""
+            val text = engine.segmentWords(syls).joinToString("")
+            if (syls.size == 1 && text.length > 1) {
+                return engine.candidateCharList(syls[0]).firstOrNull() ?: text
+            }
+            return text
+        }
+
+    /**
      * 预编辑区应显示的内容。
      *
      * 音节还没定下来时显示已输入的编码（如 "b"），
@@ -1785,9 +2146,13 @@ class InputSession(private val engine: PinyinEngine) {
         }
     }
 
+    /** 当前韵母位是否接受按键 [key]（含零声母全拼第二字母直输）。 */
+    fun acceptsFinalKey(key: String): Boolean =
+        stage == InputStage.FINAL && engine.resolveFinalHit(firstKey, key, finals) != null
+
     /** 在韵母位选定一个第二键。 */
     fun chooseFinal(key: String): Boolean {
-        val hit = finals[key] ?: return false
+        val hit = engine.resolveFinalHit(firstKey, key, finals) ?: return false
         // 插在插入点上——光标在中间时，新音节就插在那个位置
         pending.add(insertAt, hit)
         insertAt++
@@ -1988,20 +2353,26 @@ class InputSession(private val engine: PinyinEngine) {
 
     /** 空格上屏：返回要上屏的文本，并清空本轮输入。 */
     fun commitTop(): String? {
-        if (stage != InputStage.SYLLABLE || pending.isEmpty()) return null
+        val effPending = effectivePending
+        if ((stage != InputStage.SYLLABLE && tentativeZeroSyllable == null) || effPending.isEmpty()) {
+            return null
+        }
+        val effPinyin = effectivePinyin
         // 整串在词库里有命中就优先用它（那是人工标注的词）；
         // 否则用分词拼出来的句子（"woxiangchifan" -> "我想吃饭"）。
         //
         // **单音节只认单字**：词库的 "xian" 命中「西安」是连写造成的，
         // 一个音节上屏只能是一个字（用户反馈）。
-        val exact = engine.phraseFor(pinyin)?.takeIf {
-            pending.size > 1 || it.length == 1
+        val exact = engine.phraseFor(effPinyin)?.takeIf {
+            effPending.size > 1 || it.length == 1
         }
-        val segmented = sentence
+        val segmented = effectiveSentence
         val text = when {
             exact != null && exact.length >= segmented.length -> exact
             segmented.isNotEmpty() -> segmented
-            else -> previewChars
+            else -> effPending.joinToString("") {
+                engine.candidateCharList(it.syllable ?: "").firstOrNull().orEmpty()
+            }
         }
         committed += text
         reset()
@@ -2010,7 +2381,7 @@ class InputSession(private val engine: PinyinEngine) {
 
     /** 选定一个字上屏：前面的音节用默认首字，最后一个音节用选中的字。 */
     fun commitChar(ch: String): String {
-        val base = pending.dropLast(1).joinToString("") {
+        val base = effectivePending.dropLast(1).joinToString("") {
             engine.candidateCharList(it.syllable ?: "").firstOrNull().orEmpty()
         }
         val text = base + ch
@@ -2049,6 +2420,34 @@ class InputSession(private val engine: PinyinEngine) {
      */
     fun commitPrefix(text: String, consumed: Int): String {
         committed += text
+        val tentative = tentativeZeroSyllable
+        if (tentative != null) {
+            val pos = insertAt.coerceIn(0, pending.size)
+            if (consumed > pos) {
+                val pendingConsumed = (consumed - 1).coerceIn(0, pending.size)
+                for (i in 0 until pos) committedSyllables.add(pending[i].syllable ?: "")
+                committedSyllables.add(tentative)
+                for (i in pos until pendingConsumed) committedSyllables.add(pending[i].syllable ?: "")
+                committedText.append(text)
+                if (pendingConsumed > 0) pending.subList(0, pendingConsumed).clear()
+                insertAt = 0
+                stage = if (pending.isNotEmpty()) InputStage.SYLLABLE else InputStage.INITIAL
+                firstKey = null
+                finals = emptyMap()
+                caret = insertionOffset()
+                return text
+            }
+            if (consumed in 1..pos) {
+                committedSyllables.addAll(
+                    pending.subList(0, consumed).map { it.syllable ?: "" },
+                )
+                committedText.append(text)
+                pending.subList(0, consumed).clear()
+                insertAt = (pos - consumed).coerceIn(0, pending.size)
+                caret = insertionOffset()
+                return text
+            }
+        }
         if (consumed > 0 && consumed <= pending.size) {
             // 这一段的音节和文字都记下来——分组选择靠它攒出整句
             committedSyllables.addAll(

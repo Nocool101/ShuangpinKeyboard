@@ -480,9 +480,9 @@ class ShuangpinImeService : InputMethodService() {
      * **在后台跑**：这个计算要试几十种变体，挡着打字会顿。
      */
     private fun requestAsyncCorrection() {
-        val syllables = session.pending.map { it.syllable ?: "" }
+        val syllables = session.effectiveSyllables
         if (syllables.size < 2) return
-        val pinyin = session.pinyin
+        val pinyin = session.effectivePinyin
         correctionExecutor.execute {
             val fixed = try {
                 Corrections.forSentence(engine, syllables)
@@ -492,7 +492,7 @@ class ShuangpinImeService : InputMethodService() {
             if (fixed.isEmpty()) return@execute
             mainHandler.post {
                 // 期间用户又改了输入 → 这个结果过时了，丢掉
-                if (session.pinyin != pinyin) return@post
+                if (session.effectivePinyin != pinyin) return@post
                 asyncCorrections = fixed
                 renderCandidates()
             }
@@ -503,7 +503,8 @@ class ShuangpinImeService : InputMethodService() {
     private fun scheduleAsyncCorrection() {
         mainHandler.removeCallbacks(correctionDebounce)
         asyncCorrections = emptyList()
-        if (session.pending.size < 2) return
+        if (session.tentativeInitial != null) return
+        if (session.effectivePending.size < 2) return
         mainHandler.postDelayed(correctionDebounce, CORRECTION_DEBOUNCE_MS)
     }
 
@@ -815,11 +816,7 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 韵母位排法。从设置读。 */
     private fun finalArrange(): ShuangpinKeyboardView.FinalArrange =
-        if (settings?.finalArrange == ImeSettings.FINAL_ARRANGE_THUMB) {
-            ShuangpinKeyboardView.FinalArrange.THUMB
-        } else {
-            ShuangpinKeyboardView.FinalArrange.FIXED
-        }
+        ShuangpinKeyboardView.resolveFinalArrange(settings?.finalArrange)
 
     /**
      * 把键盘形态应用到键盘和候选栏。
@@ -2179,7 +2176,7 @@ class ShuangpinImeService : InputMethodService() {
             return
         }
 
-        val hasCandidates = session.pending.isNotEmpty()
+        val hasCandidates = hasPinyinInput
         // 上屏之后没有预编辑内容了，但**下一词建议还得显示**——
         // 那正是「用户刚打完一个词，接下来可能想打什么」的用处所在。
         // 智能标点也算一项：它跟「下一词」是一句话的两种收尾方式。
@@ -2253,7 +2250,8 @@ class ShuangpinImeService : InputMethodService() {
         }
         // 剪贴板摆最前面：用户刚复制的东西，点一下（或按空格）就能上屏
         if (clip != null) visibleItems = listOf(clip) + visibleItems
-        val sig = session.pinyin + "|" + visibleItems.joinToString("|") { it.text }
+        val roundKey = activeCandidatePinyin
+        val sig = roundKey + "|" + visibleItems.joinToString("|") { it.text }
         // 换了新一轮输入（拼音串变了）就回到第一页。
         // 不复位的话：用户滑到第 3 页，再打一个字，
         // 新候选还停在第 3 页——看起来像「候选没更新」。
@@ -2262,9 +2260,9 @@ class ShuangpinImeService : InputMethodService() {
         // 同一个拼音打两遍，内容一模一样，那句「没变」直接就返回了——
         // 滚动位置也就留在上一轮滑到的地方，用户看到的还是上一页，
         // 第一个候选压根没露脸（用户反馈「打过一次第二次打，第一个候选不是这个」）。
-        val newRound = session.pinyin != lastCandidatePinyin
+        val newRound = roundKey != lastCandidatePinyin
         if (newRound) {
-            lastCandidatePinyin = session.pinyin
+            lastCandidatePinyin = roundKey
             scroll.scrollTo(0, 0)
         }
         if (sig == lastCandidateSig) {
@@ -2315,7 +2313,8 @@ class ShuangpinImeService : InputMethodService() {
      * 这里必须用同一条口径，否则喂给模型的池子跟评估时不是一个池子。
      */
     private fun equalLengthCandidates(items: List<Candidate>): List<Candidate> {
-        val syllables = session.pending.size
+        if (session.tentativeInitial != null) return emptyList()
+        val syllables = session.effectivePending.size
         if (syllables <= 0) return emptyList()
         return items.filter { it.text.length == syllables }
     }
@@ -2347,8 +2346,9 @@ class ShuangpinImeService : InputMethodService() {
         val rest = items.filter {
             !isCorrectionKind(it.kind) && it.kind != CandidateKind.USER && !it.exact && !it.context
         }
+        if (session.tentativeInitial != null) return items
         val order = rerankedOrder
-        if (order.isEmpty() || rerankedPinyin != session.pinyin) return protected + rest
+        if (order.isEmpty() || rerankedPinyin != session.effectivePinyin) return protected + rest
         val rank = HashMap<String, Int>()
         order.forEachIndexed { i, text -> rank[text] = i }
         // **分组候选不参与重排**：
@@ -2360,7 +2360,7 @@ class ShuangpinImeService : InputMethodService() {
         val groups = rest.filter { it.group >= 0 }
         val plain = rest.filter { it.group < 0 }
         val equal = equalLengthCandidates(plain)
-        val others = plain.filter { it.text.length != session.pending.size }
+        val others = plain.filter { it.text.length != session.effectivePending.size }
         // sortedBy 是稳定排序，没在模型结果里的排最后
         val sorted = equal.sortedBy { rank[it.text] ?: Int.MAX_VALUE }
         // 分组候选插在整句后面（整句不在的话就是最前面）
@@ -2399,8 +2399,9 @@ class ShuangpinImeService : InputMethodService() {
      * 云端看的是「结合上文哪个候选更说得通」——后者更贴近用户真实意图。
      */
     private fun applyCloudBoost(items: List<Candidate>): List<Candidate> {
+        if (session.tentativeInitial != null) return items
         if (cloudBoost.isEmpty()) return items
-        if (cloudBoostPinyin != session.pinyin) return items
+        if (cloudBoostPinyin != session.effectivePinyin) return items
         val boosted = Candidates.promote(cloudBoost, items)
         // 云端把别的候选提上来时，三类「硬信号」仍然留在最前面——
         // 「我打过的词」「这是纠错出来的」「这一串本身就是个词」。
@@ -2451,8 +2452,9 @@ class ShuangpinImeService : InputMethodService() {
      * 「班」后面接的是「指挥」，不是「只会」。
      */
     private fun applyCorrectionRerank(items: List<Candidate>): List<Candidate> {
+        if (session.tentativeInitial != null) return items
         val order = rerankedCorrectionOrder
-        if (order.isEmpty() || rerankedCorrectionPinyin != session.pinyin) return items
+        if (order.isEmpty() || rerankedCorrectionPinyin != session.effectivePinyin) return items
         val corr = items.filter { it.kind == CandidateKind.CORRECTION }
         if (corr.size < 2) return items
         val rank = HashMap<String, Int>()
@@ -2486,11 +2488,11 @@ class ShuangpinImeService : InputMethodService() {
         val ctx = rerankContext()
         // **没上文就别问模型**：它这时候只能按字面概率瞎排，比词频还差（实测 -24.5pp）
         if (ctx.isBlank()) return
-        val key = session.pinyin + "|C|" + corr.joinToString("|") { it.text }
+        val key = session.effectivePinyin + "|C|" + corr.joinToString("|") { it.text }
         if (key == lastCorrectionRerankKey) return
         lastCorrectionRerankKey = key
 
-        val pinyin = session.pinyin
+        val pinyin = session.effectivePinyin
         val t = reranker.newToken(RerankController.CORRECTION_CHANNEL)
         reranker.request(RerankController.CORRECTION_CHANNEL, ctx, corr.map { it.text }, t) { ranked ->
             mainHandler.post {
@@ -2517,12 +2519,12 @@ class ShuangpinImeService : InputMethodService() {
         val pool = items.filter { !isCorrectionKind(it.kind) && it.kind != CandidateKind.USER && !it.exact }
         val equal = equalLengthCandidates(pool)
         if (equal.size < 2 || !reranker.ready) return
-        val key = session.pinyin + "|" + equal.joinToString("|") { it.text }
+        val key = session.effectivePinyin + "|" + equal.joinToString("|") { it.text }
         if (key == lastRerankKey) return
         lastRerankKey = key
 
         val ctx = rerankContext()
-        val pinyin = session.pinyin
+        val pinyin = session.effectivePinyin
         val t = reranker.newToken()
         reranker.request(ctx, equal.map { it.text }, t) { ranked ->
             mainHandler.post {
@@ -2945,7 +2947,7 @@ class ShuangpinImeService : InputMethodService() {
      * @return true = 走这条路上屏了；false = 这个词覆盖了整串，按老路上屏
      */
     private fun commitWordPrefix(word: String): Boolean {
-        val syllables = session.pending.map { it.syllable ?: "" }
+        val syllables = session.effectiveSyllables
         if (syllables.isEmpty()) return false
         // 用**带音节跨度**的分词结果：词库里有「西安」这种一个音节对应两个字的词条，
         // 按序号数会数错位（用户反馈「选前面的词，后面的字就没了」的根因之一）。
@@ -3223,10 +3225,18 @@ class ShuangpinImeService : InputMethodService() {
         openPanelAt(0)
     }
 
+    /** 当前是否有可展示候选的拼音输入（含声母待定联想与零声母单韵母待定状态）。 */
+    private val hasPinyinInput: Boolean
+        get() = session.effectivePending.isNotEmpty() || session.tentativeInitial != null
+
+    /** 当前候选对应的拼音键（含末尾半截声母，确保每次按键都刷新页码与签名）。 */
+    private val activeCandidatePinyin: String
+        get() = if (session.tentativeInitial != null) session.composingText else session.effectivePinyin
+
     /** 展开选字面板，并且定位到第 [index] 个音节。 */
     private fun openPanelAt(index: Int) {
         val p = panel ?: return
-        val segs = session.pending.map { it.syllable ?: "" }
+        val segs = session.effectiveSyllables
         if (segs.isEmpty()) return
         panelSegments = segs
         panelPicked = MutableList(segs.size) { null }
@@ -3256,7 +3266,7 @@ class ShuangpinImeService : InputMethodService() {
      * 点哪个音节的字，就替哪个音节——不能一律替最后一个。
      */
     private fun commitCharAt(ch: String, index: Int) {
-        val pending = session.pending
+        val pending = session.effectivePending
         if (index !in pending.indices) {
             commitChar(ch)
             return
@@ -3301,7 +3311,7 @@ class ShuangpinImeService : InputMethodService() {
         // 面板里没东西可显示，收起来。
         // 不收的话用户会困在一个空面板里——键盘回不来，
         // 面板上只有一句「这个音节没有候选字」。
-        if (session.pending.isEmpty()) {
+        if (!hasPinyinInput) {
             closePanel()
             return
         }
@@ -3315,8 +3325,8 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 某个音节的候选字。 */
     private fun panelSegmentChars(index: Int): List<String> {
-        val hit = session.pending.getOrNull(index) ?: return emptyList()
-        val syl = hit.syllable ?: return emptyList()
+        val syl = session.effectivePending.getOrNull(index)?.syllable
+        if (syl == null) return emptyList()
         // 用 candidateCharListPreferred（一个汉字一个元素，且把用户挑过的字提到前面），
         // 不是把连写字符串按字符切：
         // 扩展区的字（𫘪 这种）在 UTF-16 里是两个码元，切开就是两个乱码。
@@ -3547,7 +3557,7 @@ class ShuangpinImeService : InputMethodService() {
         // 这里原来是页码（1/31），现在整块位置是**辅码键**（点开是笔画屏）。
         // 只有正在打拼音时才能用：没拼音时候选栏里没有字可挑，
         // 摆一个能按的按钮只会让人以为坏了。
-        val usable = session.pending.isNotEmpty()
+        val usable = session.effectivePending.isNotEmpty()
         indicator.visibility = if (usable || strokeMode) View.VISIBLE else View.INVISIBLE
         indicator.text = when {
             strokeMode -> if (strokeInput.isEmpty()) "形码" else strokeInput
@@ -3598,6 +3608,8 @@ class ShuangpinImeService : InputMethodService() {
             exitStroke()
             return
         }
+        if (session.effectivePending.isEmpty()) return
+        session.commitTentativeZero()
         if (session.pending.isEmpty()) return
         // 和「改这个字」模式互斥（两者都接管候选栏）
         editingSyllable = null
@@ -4335,12 +4347,12 @@ class ShuangpinImeService : InputMethodService() {
             diagCloud("整句: 联想已收起（退格后）")
             return
         }
-        // 拼音还是半截的时候问了也没意义——至少要有一个完整的音节
-        if (session.stage != InputStage.SYLLABLE) {
+        // 拼音还是半截的时候问了也没意义——至少要有一个完整的音节（或待定零声母单韵母）
+        if (session.stage != InputStage.SYLLABLE && session.tentativeZeroSyllable == null) {
             diagCloud("整句: stage=${session.stage}，没有完整音节")
             return
         }
-        val pinyin = session.pinyin
+        val pinyin = session.effectivePinyin
         if (pinyin.isEmpty()) return
         // 候选池里带上纠错候选：用户十有八九是想打那个被纠正出来的词。
         // 带上和候选栏同一份上下文（上一块上屏的拼音/文字），
@@ -4394,7 +4406,7 @@ class ShuangpinImeService : InputMethodService() {
                 // 用户已用退格收起联想：晚到的结果不能塞回来
                 if (suggestionsDismissed) return@post
                 // 已经换了输入 → 这个结果作废
-                if (session.pinyin != pinyin) return@post
+                if (session.effectivePinyin != pinyin) return@post
                 if (reply.next.isNotEmpty()) {
                     cloudBoost = reply.next
                     cloudBoostPinyin = pinyin
@@ -4615,7 +4627,7 @@ class ShuangpinImeService : InputMethodService() {
         val text = clipboardText ?: return null
         if (clipboardUsed) return null
         if (clipboardStamp <= lastCommitStamp) return null
-        if (session.pending.isNotEmpty()) return null
+        if (hasPinyinInput) return null
         if (stripUnrenderable(text).isEmpty()) return null
         return Candidate(text, CandidateKind.CLIPBOARD)
     }
@@ -4729,7 +4741,7 @@ class ShuangpinImeService : InputMethodService() {
     private fun insertSentenceFixes(items: List<Candidate>): List<Candidate> {
         if (sentenceFixes.isEmpty()) return items
         // 拼音串已经变了：这份修正对应的是上一轮输入，不能套到这一轮
-        if (sentenceFixPinyin != session.pinyin) return items
+        if (sentenceFixPinyin != session.effectivePinyin) return items
         val existing = items.mapTo(HashSet()) { it.text }
         val fresh = sentenceFixes
             .filter { it.isNotEmpty() && existing.add(it) }
@@ -4769,10 +4781,11 @@ class ShuangpinImeService : InputMethodService() {
 
     /** 本地即时修正的整句（没命中就 null）。 */
     private fun localContextFix(items: List<Candidate>): String? {
-        val syllables = session.pending.map { it.syllable ?: "" }
+        if (session.tentativeInitial != null) return null
+        val syllables = session.effectiveSyllables
         if (syllables.isEmpty()) return null
         val sentence = items.firstOrNull { it.kind == CandidateKind.SENTENCE }?.text
-            ?: session.sentence
+            ?: session.effectiveSentence
         if (sentence.isEmpty()) return null
         // 语境 = 上文 + 当前整句（「节气」两个字就在当前整句里）
         return ContextWords.fix(syllables, sentence, committedText.toString() + sentence)
@@ -4841,13 +4854,14 @@ class ShuangpinImeService : InputMethodService() {
     ) {
         // 学习必须在会话重置**之前**做：拼音串（session.pinyin）
         // 这时候还在，重置后就没了。
-        val allSyllables = session.pending.map { it.syllable ?: "" }
+        val allSyllables = session.effectiveSyllables
+        val completeOnly = session.tentativeInitial == null || (consumed > 0 && consumed <= session.insertAt)
         val pinyin = if (consumed > 0) {
             allSyllables.take(consumed).joinToString("")
         } else {
             allSyllables.joinToString("")
         }
-        if (learn) {
+        if (learn && completeOnly) {
             val learnUnits = units ?: learningUnits(text, consumed, split)
             if (learnUnits.isEmpty() && pinyin.isNotEmpty() && text.length >= 2) {
                 // 字音对不齐（例如词库里的长词「你好吗」只覆盖两个音节，
@@ -4867,7 +4881,7 @@ class ShuangpinImeService : InputMethodService() {
         } else {
             session.commitText(text)
         }
-        commitToHost(text, followUp, pinyin)
+        commitToHost(text, followUp, if (completeOnly) pinyin else null)
     }
 
     // ------------------------------------------------------------------
@@ -4937,7 +4951,7 @@ class ShuangpinImeService : InputMethodService() {
         syllableCount: Int = 0,
         split: Boolean = true,
     ): List<Pair<String, String>> {
-        val all = session.pending.map { it.syllable ?: "" }
+        val all = session.effectiveSyllables
         val tail = if (syllableCount in 1..all.size) all.take(syllableCount) else all
         // 本轮已经提交掉的 + 这一次提交的 = 整轮
         val syllables = session.roundCommittedSyllables + tail
@@ -5063,7 +5077,7 @@ class ShuangpinImeService : InputMethodService() {
 
     private fun commitChar(ch: String) {
         // 同样统一走 session 里的实现，别在服务层再抄一遍
-        val pinyin = session.pinyin
+        val pinyin = activeCandidatePinyin
         val text = session.commitChar(ch)
         commitToHost(text, pinyin = pinyin)
     }
@@ -5083,7 +5097,7 @@ class ShuangpinImeService : InputMethodService() {
         // ① 滑选中了某条 → 空格上屏**选中的那条**
         if (commitSelectedCandidate()) return
         // ② 正在打拼音（有待上屏的候选）→ 空格上屏**第一候选**（双拼的老规矩）
-        if (editingSyllable == null && session.pending.isNotEmpty()) {
+        if (editingSyllable == null && hasPinyinInput) {
             if (commitTopCandidate(includeNextWord = false)) return
         }
         // ③ 剪贴板：候选栏最前面那一块就是它 → 空格直接上屏
@@ -5091,7 +5105,7 @@ class ShuangpinImeService : InputMethodService() {
         //    用户的要求：「复制的内容直接显示在候选区，点击空格键可以直接上屏」。
         //    剪贴板优先于下一词建议——它是用户**刚做的动作**，
         //    下一词只是猜测。
-        if (editingSyllable == null && session.pending.isEmpty()) {
+        if (editingSyllable == null && !hasPinyinInput) {
             if (clipboardCandidate() != null) {
                 commitClipboard()
                 return
@@ -5122,7 +5136,7 @@ class ShuangpinImeService : InputMethodService() {
      */
     private fun commitTopCandidate(includeNextWord: Boolean = true): Boolean {
         val top = topCandidateText
-        if (top != null && session.pending.isNotEmpty()) {
+        if (top != null && hasPinyinInput) {
             // **空格上屏也要学**：用户按空格上屏了这条，就是「这次打的拼音
             // 应该出来这个文字」的明确信号。
             // 以前这里 learn = false（怕每个常用词都变成 USER 候选），
@@ -5223,13 +5237,13 @@ class ShuangpinImeService : InputMethodService() {
     private fun finishPendingInput() {
         // 「改这个字」模式不动：那是用户正在挑字，别插手
         if (editingSyllable != null) return
-        if (session.pending.isEmpty()) return
+        if (!hasPinyinInput) return
         val top = topCandidateText
         if (top != null) {
             commitText(top, followUp = false)
             return
         }
-        val pinyin = session.pinyin
+        val pinyin = session.effectivePinyin
         session.commitTop()?.let { commitToHost(it, followUp = false, pinyin = pinyin) }
     }
 

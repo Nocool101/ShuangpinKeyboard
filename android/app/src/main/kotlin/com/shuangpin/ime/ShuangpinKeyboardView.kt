@@ -94,10 +94,13 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
      * - [THUMB]：单手模式下把韵母聚到拇指那一侧（按常用度重排）。
      *   够得着是够着了，但**每换一个声母键位就换一套**——
      *   用户反馈「目前的布局不容易记忆」，所以它不再是默认。
+     * - [HIDE]：按完声母后不再切换显示韵母（保持声母位键面、不重排也不重绘），
+     *   减少视觉跳变和重排开销，适合熟悉双拼键位的用户盲打提速。
      */
     enum class FinalArrange {
         FIXED,
         THUMB,
+        HIDE,
     }
 
     interface Listener {
@@ -588,16 +591,23 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     }
 
     /**
-     * 会话阶段变了就重排键位。
+     * 会话阶段变了就同步键位/键面。
      *
-     * 韵母位在「拇指优先」模式下要重排（把韵母聚到拇指那一侧），
-     * 所以阶段一变必须重新 layout——只 invalidate 是不够的。
+     * - `THUMB`：韵母位要把可用韵母聚到拇指一侧，阶段一变必须重新 layout。
+     * - `FIXED`：键位不变，只需要重画把韵母标签和高亮/灰键切换出来。
+     * - `HIDE`：按完声母后键位和键面都不切到韵母态，跳过 layout 和整盘重绘以提升输入速度。
      */
     fun syncSession() {
         val stage = session?.stage
+        if (!shouldInvalidateOnSessionSync(finalArrange)) {
+            laidOutStage = stage
+            return
+        }
         if (stage != laidOutStage) {
             laidOutStage = stage
-            layoutKeys()
+            if (shouldRelayoutOnStageChange(finalArrange)) {
+                layoutKeys()
+            }
         }
         invalidate()
     }
@@ -1194,10 +1204,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     private fun drawKeyPreview(canvas: Canvas, key: Key) {
         if (key.kind != Kind.PINYIN && key.kind != Kind.RAW) return
         val face = if (key.kind == Kind.PINYIN) {
-            val s = session
-            val e = engine
-            if (s == null || e == null) null
-            else KeyboardFaces.forKey(e.scheme, s.stage, s.finals, key.id)
+            pinyinKeyFace(key.id)
         } else {
             null
         }
@@ -1228,15 +1235,23 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         canvas.drawText(label, box.centerX(), baseline, previewText)
     }
 
+    /** 计算中文双拼键在当前设置与输入阶段下的显示键面。 */
+    private fun pinyinKeyFace(keyId: String): KeyFace? {
+        val s = session ?: return null
+        val e = engine ?: return null
+        return KeyboardFaces.forKey(
+            scheme = e.scheme,
+            stage = s.stage,
+            finals = s.finals,
+            key = keyId,
+            showFinals = shouldShowFinals(finalArrange),
+        )
+    }
+
     private fun drawPinyin(canvas: Canvas, key: Key) {
         // 键面内容在**绘制时**按当前状态计算，状态一变键面立刻换
-        val s = session
-        val e = engine
-        val face = if (s != null && e != null) {
-            KeyboardFaces.forKey(e.scheme, s.stage, s.finals, key.id)
-        } else {
-            KeyFace(big = key.id, sub = null, badge = key.id, dead = false, accent = false)
-        }
+        val face = pinyinKeyFace(key.id)
+            ?: KeyFace(big = key.id, sub = null, badge = key.id, dead = false, accent = false)
 
         val p = palette
         fill.color = when {
@@ -1282,10 +1297,12 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             canvas.drawText(badge, key.rect.left + dp(3f), key.rect.top + dp(11f), badgeText)
         }
 
+        val showFinals = shouldShowFinals(finalArrange)
+        val hideFinals = !showFinals
         val sub = face.sub
         val hasSub = !sub.isNullOrEmpty()
 
-        // 主标签：声母位是声母，韵母位是韵母
+        // 主标签：不显韵母模式下统一突出键位字母，其余模式保持原字号规则
         bigText.color = when {
             face.dead -> p.deadText
             face.accent -> p.accentKeyText
@@ -1293,6 +1310,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         }
         bigText.textSize = dp(
             when {
+                hideFinals -> if (tight) 14.5f else 19f
                 tight -> 13f
                 face.big.length >= 3 -> 14f
                 else -> 17f
@@ -1312,13 +1330,22 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             (bigText.descent() + bigText.ascent()) / 2f
         canvas.drawText(bigShown, key.rect.centerX(), bigBaseline, bigText)
 
-        // 副标签（声母位：该键承载的常用韵母）
+        // 副标签（声母位：该键承载的常用韵母；不显韵母模式下变小、变细、变淡）
         if (hasSub) {
             // 键窄的时候只显示第一个韵母：「er/uan」→「er」。
             // 挤着显示两个在单手模式下根本看不清，倒不如只留常用的那个。
             var shown = if (narrow) sub.substringBefore('/') else sub
-            smallText.color = if (face.dead) p.deadText else p.muted
-            smallText.isFakeBoldText = true
+            smallText.color = when {
+                face.dead -> p.deadText
+                hideFinals -> Color.argb(
+                    if (p.dark) 160 else 145,
+                    Color.red(p.muted),
+                    Color.green(p.muted),
+                    Color.blue(p.muted),
+                )
+                else -> p.muted
+            }
+            smallText.isFakeBoldText = showFinals
             // **拼音提示是小字**：它只是提示，按的是键上的大字。
             // 长的（「ia/ua」「ing/uai」「iang/uang」）再小一号——
             // 那几个正好都在最下面一排，太大就把键面撑满了（用户反馈
@@ -1328,13 +1355,17 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
             // 主标签留 6dp 是因为它又大又粗，拼音不用。
             val subMax = key.rect.width() - dp(2f)
             // 矮键盘上拼音提示再小一号，否则会跟大字挤在一起
-            smallText.textSize = dp(
+            val baseSubSize = dp(
                 when {
+                    hideFinals && tight -> 6.5f
+                    hideFinals && shown.length >= 4 -> 8f
+                    hideFinals -> 8.5f
                     tight -> 7.5f
                     shown.length >= 4 -> 9f
                     else -> 10f
                 }
             )
+            smallText.textSize = baseSubSize
             while (smallText.measureText(shown) > subMax && smallText.textSize > dp(6f)) {
                 smallText.textSize -= dp(0.5f)
             }
@@ -1348,13 +1379,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
                 if (shorter.isNotEmpty()) {
                     // 短的也要缩到装得下为止（单手模式键很窄），
                     // 宁可小一点，也要把「这个键是整体认读」这件事说出来。
-                    smallText.textSize = dp(
-                        when {
-                            tight -> 7.5f
-                            shown.length >= 4 -> 9f
-                            else -> 10f
-                        }
-                    )
+                    smallText.textSize = baseSubSize
                     while (smallText.measureText(shorter) > subMax && smallText.textSize > dp(6f)) {
                         smallText.textSize -= dp(0.5f)
                     }
@@ -1465,8 +1490,7 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
     private fun isDeadKey(key: Key): Boolean {
         if (key.kind != Kind.PINYIN) return false
         val s = session ?: return false
-        val e = engine ?: return false
-        return KeyboardFaces.forKey(e.scheme, s.stage, s.finals, key.id).dead
+        return s.stage == InputStage.FINAL && !s.acceptsFinalKey(key.id)
     }
 
     /**
@@ -1903,6 +1927,25 @@ class ShuangpinKeyboardView @JvmOverloads constructor(
         internal data class HorizontalBounds(val blockLeft: Float, val blockWidth: Float)
 
         internal data class SideColumnBounds(val left: Float, val width: Float)
+
+        /** 将设置值解析为韵母位模式。 */
+        internal fun resolveFinalArrange(value: String?): FinalArrange = when (value) {
+            ImeSettings.FINAL_ARRANGE_THUMB -> FinalArrange.THUMB
+            ImeSettings.FINAL_ARRANGE_HIDE -> FinalArrange.HIDE
+            else -> FinalArrange.FIXED
+        }
+
+        /** 按完声母后是否需要在键面上显示韵母。 */
+        internal fun shouldShowFinals(arrange: FinalArrange): Boolean =
+            arrange != FinalArrange.HIDE
+
+        /** 会话阶段变化时是否需要重新布局键位（仅拇指优先模式会重排键位）。 */
+        internal fun shouldRelayoutOnStageChange(arrange: FinalArrange): Boolean =
+            arrange == FinalArrange.THUMB
+
+        /** 会话阶段同步时是否需要重绘键盘（不显韵母模式下键面不随阶段改变）。 */
+        internal fun shouldInvalidateOnSessionSync(arrange: FinalArrange): Boolean =
+            arrange != FinalArrange.HIDE
 
         /** 辅码模式移除长按按压选字，只保留正常输入时的长按挪拼音光标。 */
         internal fun shouldScheduleCaretLongPress(

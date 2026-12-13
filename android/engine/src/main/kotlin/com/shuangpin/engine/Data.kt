@@ -4,6 +4,7 @@ import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 数据层：双拼方案、音节表、词典。
@@ -189,6 +190,8 @@ class PhraseStore private constructor(
     private val blob: String,
     private val lineStart: IntArray,
 ) {
+    private val initialTopCache = ConcurrentHashMap<String, List<WordCand>>()
+
     /** 该拼音串的候选词，按词频降序。查不到返回空列表。 */
     fun candidates(pinyin: String): List<WordCand> {
         val raw = rawValue(pinyin) ?: return emptyList()
@@ -260,6 +263,141 @@ class PhraseStore private constructor(
         val raw = rawValue(pinyin) ?: return null
         val end = raw.indexOf(',')
         return parseCand(if (end < 0) raw else raw.substring(0, end))
+    }
+
+    /**
+     * 查找以声母 [initial] 开头的高频候选词（按词频与字频排序，结果按声母懒缓存）。
+     *
+     * 当 [initial] 为 `z`/`c`/`s` 时会跳过 `zh`/`ch`/`sh` 词条，避免声母串音。
+     * 扫描时只解析每行首个候选的整数分数，低分条目不分配字符串。
+     */
+    fun topForInitial(
+        initial: String,
+        limit: Int = 20,
+        charRank: (String) -> Int = { 0 },
+    ): List<WordCand> {
+        if (initial.isEmpty() || limit <= 0 || size == 0) return emptyList()
+        initialTopCache[initial]?.let { return it.take(limit) }
+
+        val range = prefixRange(initial)
+        if (range.isEmpty()) {
+            initialTopCache[initial] = emptyList()
+            return emptyList()
+        }
+
+        val excludeH = isPlainDental(initial)
+        val rowCount = range.last - range.first + 1
+        var minScore = if (rowCount <= 500) 1 else 28
+        var highCount = 0
+        val pool = ArrayList<WordCand>(256)
+
+        for (idx in range) {
+            if (excludeH && keyCharAt(idx, 1) == 'h') continue
+            val sc = firstScoreAt(idx)
+            if (sc < minScore) continue
+            val cand = firstCandidateAt(idx) ?: continue
+            pool += cand
+            if (sc >= 76) {
+                highCount++
+                if (highCount >= 250 && minScore < 76) minScore = 76
+            }
+        }
+
+        val sorted = rankInitialMatches(pool, preferredLen = 2, charRank = charRank)
+            .take(INITIAL_CACHE_LIMIT)
+        initialTopCache.putIfAbsent(initial, sorted)
+        return sorted.take(limit)
+    }
+
+    /**
+     * 查找「已输入拼音 [prefix] + 末尾声母 [initial]」匹配的候选词（如 `kan` + `j` →「看见」）。
+     *
+     * 当候选行区间较小时直接前缀扫描（保留多音节长词）；区间较大时改走合法音节二分，避免扫大区间。
+     */
+    fun topForPrefixInitial(
+        prefix: String,
+        initial: String,
+        legalSyllables: List<String>,
+        preferredLen: Int = 0,
+        limit: Int = 16,
+        charRank: (String) -> Int = { 0 },
+    ): List<WordCand> {
+        if (initial.isEmpty() || limit <= 0 || size == 0) return emptyList()
+        val fullPrefix = prefix + initial
+        val range = prefixRange(fullPrefix)
+        if (range.isEmpty()) return emptyList()
+
+        val excludeH = isPlainDental(initial)
+        val rowCount = range.last - range.first + 1
+        val pool = ArrayList<WordCand>(64)
+
+        if (rowCount <= MAX_INITIAL_PREFIX_SCAN) {
+            val minScore = if (rowCount <= 200) 1 else 28
+            for (idx in range) {
+                if (excludeH && keyCharAt(idx, fullPrefix.length) == 'h') continue
+                if (rowCount <= 200) {
+                    for (cand in candidatesAt(idx)) {
+                        if (cand.score >= minScore) pool += cand
+                    }
+                } else {
+                    val sc = firstScoreAt(idx)
+                    if (sc < minScore) continue
+                    firstCandidateAt(idx)?.let { pool += it }
+                }
+            }
+        } else {
+            for (syl in legalSyllables) {
+                for (cand in candidates(prefix + syl)) {
+                    if (cand.score > 27) pool += cand
+                }
+            }
+        }
+        return rankInitialMatches(pool, preferredLen = preferredLen, charRank = charRank).take(limit)
+    }
+
+    private fun isPlainDental(initial: String): Boolean =
+        initial.length == 1 && (initial[0] == 'z' || initial[0] == 'c' || initial[0] == 's')
+
+    private fun rankInitialMatches(
+        pool: List<WordCand>,
+        preferredLen: Int,
+        charRank: (String) -> Int,
+    ): List<WordCand> =
+        pool.sortedWith(
+            compareByDescending<WordCand> { it.score }
+                .thenByDescending { preferredLen > 0 && it.text.length == preferredLen }
+                .thenBy { it.text.length }
+                .thenByDescending { charRank(it.text) }
+        ).distinctBy { it.text }
+
+    private fun keyCharAt(idx: Int, offset: Int): Char {
+        val pos = lineStart[idx] + offset
+        return if (pos < blob.length) blob[pos] else '\u0000'
+    }
+
+    /** 直接解析第 idx 行首个候选的整数分数，避免为低分条目分配字符串。 */
+    private fun firstScoreAt(idx: Int): Int {
+        var i = lineStart[idx]
+        val n = blob.length
+        while (i < n && blob[i] != '\t') i++
+        i++
+        var sep = -1
+        while (i < n) {
+            val ch = blob[i]
+            if (ch == ',' || ch == '\n') break
+            if (ch == ':') sep = i
+            i++
+        }
+        if (sep < 0 || sep + 1 >= i) return Int.MIN_VALUE
+        var acc = 0
+        var any = false
+        for (p in (sep + 1) until i) {
+            val d = blob[p] - '0'
+            if (d !in 0..9) return Int.MIN_VALUE
+            acc = acc * 10 + d
+            any = true
+        }
+        return if (any) acc else Int.MIN_VALUE
     }
 
     /** 词库条目数。 */
@@ -341,6 +479,9 @@ class PhraseStore private constructor(
     }
 
     companion object {
+        private const val INITIAL_CACHE_LIMIT = 32
+        private const val MAX_INITIAL_PREFIX_SCAN = 1500
+
         /** 空词库（词库还没加载完时用）。 */
         val EMPTY: PhraseStore = fromText("")
 
@@ -398,6 +539,31 @@ class Dictionary(
 
     /** 全部候选词（含分数），按词频降序。 */
     fun phraseCands(pinyin: String): List<WordCand> = phrases.candidates(pinyin)
+
+    private val charScoreMap: Map<String, Int> by lazy {
+        val map = HashMap<String, Int>(4096)
+        for (list in chars.values) {
+            for (c in list) {
+                if (c.score <= 0) break
+                val prev = map[c.text] ?: 0
+                if (c.score > prev) map[c.text] = c.score
+            }
+        }
+        map
+    }
+
+    /** 词的常用字频和（在短语同分时优先把常见字组成的词排在前面）。 */
+    fun charRankScore(word: String): Int {
+        var sum = 0
+        var i = 0
+        while (i < word.length) {
+            val cp = word.codePointAt(i)
+            val ch = String(Character.toChars(cp))
+            sum += charScoreMap[ch] ?: 0
+            i += Character.charCount(cp)
+        }
+        return sum
+    }
 }
 
 /** 引擎所需的全部数据。 */

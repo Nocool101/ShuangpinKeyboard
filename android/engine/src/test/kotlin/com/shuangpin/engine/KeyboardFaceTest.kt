@@ -170,4 +170,48 @@ class KeyboardFaceTest {
         assertTrue("退格后应回到声母位", initialStage.isEmpty())
         assertTrue("韵母位至少有若干可用键", finalsOnly.size >= 16)
     }
+
+    @Test
+    fun `不显韵母模式下主标签始终显示加粗字母且特殊声母放到副标签`() {
+        // 声母位下，u/i/v/a/e/o 也以字母为主标签，sh/ch/zh/零 移到副标签
+        val u0 = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "u", showFinals = false)
+        assertEquals("u 键主标签应为字母 u", "u", u0.big)
+        assertEquals("u 键副标签应为 sh", "sh", u0.sub)
+        assertEquals(null, u0.badge)
+
+        val i0 = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "i", showFinals = false)
+        assertEquals("i", i0.big)
+        assertEquals("ch", i0.sub)
+        assertEquals(null, i0.badge)
+
+        val v0 = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "v", showFinals = false)
+        assertEquals("v", v0.big)
+        assertEquals("zh", v0.sub)
+        assertEquals(null, v0.badge)
+
+        val a0 = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "a", showFinals = false)
+        assertEquals("a", a0.big)
+        assertEquals("零", a0.sub)
+        assertEquals(null, a0.badge)
+
+        // 按完声母进入 FINAL 阶段后键面保持不变（不切韵母、不高亮、不变灰）
+        session.pressKey("n")
+        assertEquals(InputStage.FINAL, session.stage)
+
+        val d = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "d", showFinals = false)
+        assertEquals("主标签仍保持字母 d", "d", d.big)
+        assertEquals("副标签仍保持 ai", "ai", d.sub)
+        assertEquals("d 键角标应为空", null, d.badge)
+        assertFalse("不再高亮韵母键", d.accent)
+        assertFalse("不再标灰", d.dead)
+
+        val y = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "y", showFinals = false)
+        assertEquals("主标签仍保持 y", "y", y.big)
+        assertEquals("副标签仍保持整体认读", "整体认读", y.sub)
+        assertFalse("无效键也不变灰", y.dead)
+        assertFalse(y.accent)
+
+        val u1 = KeyboardFaces.forKey(engine.scheme, session.stage, session.finals, "u", showFinals = false)
+        assertEquals(u0, u1)
+    }
 }

@@ -208,4 +208,36 @@ class ThemeAndOneHandLayoutTest {
             )
         )
     }
+
+    @Test
+    fun `final arrange mode resolves hide mode and skips relayout and redraw`() {
+        assertEquals(
+            ShuangpinKeyboardView.FinalArrange.FIXED,
+            ShuangpinKeyboardView.resolveFinalArrange(ImeSettings.FINAL_ARRANGE_FIXED),
+        )
+        assertEquals(
+            ShuangpinKeyboardView.FinalArrange.FIXED,
+            ShuangpinKeyboardView.resolveFinalArrange(null),
+        )
+        assertEquals(
+            ShuangpinKeyboardView.FinalArrange.THUMB,
+            ShuangpinKeyboardView.resolveFinalArrange(ImeSettings.FINAL_ARRANGE_THUMB),
+        )
+        assertEquals(
+            ShuangpinKeyboardView.FinalArrange.HIDE,
+            ShuangpinKeyboardView.resolveFinalArrange(ImeSettings.FINAL_ARRANGE_HIDE),
+        )
+
+        assertTrue(ShuangpinKeyboardView.shouldShowFinals(ShuangpinKeyboardView.FinalArrange.FIXED))
+        assertTrue(ShuangpinKeyboardView.shouldShowFinals(ShuangpinKeyboardView.FinalArrange.THUMB))
+        assertFalse(ShuangpinKeyboardView.shouldShowFinals(ShuangpinKeyboardView.FinalArrange.HIDE))
+
+        assertFalse(ShuangpinKeyboardView.shouldRelayoutOnStageChange(ShuangpinKeyboardView.FinalArrange.FIXED))
+        assertTrue(ShuangpinKeyboardView.shouldRelayoutOnStageChange(ShuangpinKeyboardView.FinalArrange.THUMB))
+        assertFalse(ShuangpinKeyboardView.shouldRelayoutOnStageChange(ShuangpinKeyboardView.FinalArrange.HIDE))
+
+        assertTrue(ShuangpinKeyboardView.shouldInvalidateOnSessionSync(ShuangpinKeyboardView.FinalArrange.FIXED))
+        assertTrue(ShuangpinKeyboardView.shouldInvalidateOnSessionSync(ShuangpinKeyboardView.FinalArrange.THUMB))
+        assertFalse(ShuangpinKeyboardView.shouldInvalidateOnSessionSync(ShuangpinKeyboardView.FinalArrange.HIDE))
+    }
 }
